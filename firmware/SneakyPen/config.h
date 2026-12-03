@@ -4,12 +4,22 @@
 // token del worker e Wi-Fi di fabbrica: in secrets.h (non sta nel repo, vedi secrets.h.example)
 #include "secrets.h"
 
-#define FW_VERSION      "0.3"
+#define FW_VERSION      "0.3.2"
 
 // worker Cloudflare che parla con Gemini (la chiave Gemini sta solo li')
 #define WORKER_URL      "https://sneakypen-ai.fedefas-210.workers.dev/ask"
 
-#define SLEEP_AFTER_MS  (3UL * 60UL * 1000UL)  // deep sleep dopo 3 minuti senza usarla
+// Potenza di trasmissione Wi-Fi in quarti di dBm (il driver accetta 8..84 e la arrotonda ai suoi gradini:
+// 20 = 5 dBm, 28 = 7 dBm, 34 = 8,5 dBm, 44 = 11 dBm, 80 = 20 dBm; 0 = massima, 20 dBm).
+// Su questa scheda da ~8 dBm in su il segnale esce distorto: il router non decodifica le trame e la
+// connessione fallisce con AUTH_EXPIRE/ASSOC_EXPIRE (motivi 2 e 4). Prova "NET" (Wi-Fi + HTTPS al worker):
+// 8,5 dBm 0/2; 7 dBm 5/5 con HTTPS in 1,1-2,4 s; 5 dBm 18/18 con HTTPS in 0,6-1,0 s. Uso 5 dBm: piu' margine
+// e piu' veloce. Quando la rete d'antenna (R16/C19) sara' sistemata, rimettere 0 e verificare con
+// "WIFI p=20", "AP sweep" e "NET".
+#define WIFI_TX_QDBM    20
+
+#define AUTO_SLEEP      0                      // 1 = deep sleep automatico (inattivita' e batteria scarica); 0 = mai, finche' non c'e' la batteria
+#define SLEEP_AFTER_MS  (3UL * 60UL * 1000UL)  // con AUTO_SLEEP 1: deep sleep dopo 3 minuti senza usarla
 #define MAX_WIFI_NETS   4
 #define MAX_NOTES       50
 #define MAX_TEXT_LEN    200                    // caratteri massimi di domanda o nota

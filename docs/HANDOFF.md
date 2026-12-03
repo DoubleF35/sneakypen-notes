@@ -12,7 +12,7 @@ Penna AI per studenti (anche DSA). Si scrive una domanda (in futuro si fotografa
 - Un solo tasto su GPIO1 (premuto = LOW, va bene per il risveglio dal deep sleep).
 - Batteria su GPIO2 (partitore 1M/1M, x2), USB presente su GPIO7 (partitore 100k/150k).
 - Camera OV2640 non ancora montata (alimentazione con GPIO21 LOW).
-- Antenna chip Walsin RFANT3216120A5T con rete di accordo R16/C19. Vedi "Problema 1".
+- Antenna chip Walsin RFANT3216120A5T con rete di accordo R16/C19 (montati: R16 = 0 Ω, C19 non montato). Vedi "Problema 1".
 - Mappa completa dei pin in `firmware/SneakyPen/sneakypen_pins.h` e in `docs/hardware.md`.
 
 ## Cosa c'è in questo repo
@@ -20,7 +20,7 @@ Penna AI per studenti (anche DSA). Si scrive una domanda (in futuro si fotografa
 | Cartella | Cosa |
 |---|---|
 | `index.html` | Pagina note (GitHub Pages: https://federicofassio.it/sneakypen-notes/) |
-| `firmware/SneakyPen/` | Firmware v0.3 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
+| `firmware/SneakyPen/` | Firmware v0.3.2 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
 | `worker/` | Worker Cloudflare `sneakypen-ai` (Gemini + note dalla pagina web) |
 | `docs/` | Questo documento e le note hardware |
 
@@ -33,15 +33,15 @@ Il vecchio firmware "passo 1" (U8g2 a moduli, con simulatore) sta nel repo priva
 3. Con arduino-cli (quello dell'Arduino IDE sta in `C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe`):
 
 ```
-arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashMode=qio,FlashSize=4M,PSRAM=enabled,PartitionScheme=huge_app --output-dir build firmware/SneakyPen
-arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashMode=qio,FlashSize=4M,PSRAM=enabled,PartitionScheme=huge_app -p COM7 --input-dir build firmware/SneakyPen
+arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashMode=qio,FlashSize=4M,PSRAM=enabled,PartitionScheme=huge_app --output-dir firmware/SneakyPen/build firmware/SneakyPen
+arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,FlashMode=qio,FlashSize=4M,PSRAM=enabled,PartitionScheme=huge_app -p COM7 --input-dir firmware/SneakyPen/build firmware/SneakyPen
 ```
 
-- La compilazione richiede 2-4 minuti.
-- Se l'upload dice che COM7 non esiste, la penna è in deep sleep (si addormenta dopo 3 minuti): premi il tasto.
+- La compilazione richiede 2-4 minuti. `firmware/SneakyPen/build` è già in `.gitignore`.
+- Finché non c'è la batteria `AUTO_SLEEP` è 0 (`config.h`): la penna non va in deep sleep da sola, solo dal menu Spegni o col comando `z`. Se l'upload dice che COM7 non esiste, è in deep sleep: premi il tasto.
 - Il codice sta in un `.cpp` e non nell'`.ino` perché i prototipi generati in automatico dall'IDE rompevano i tipi (AxisNav, Ev, Net).
 
-## Cosa fa il firmware v0.3
+## Cosa fa il firmware v0.3.2
 
 - **Grafica (U8g2):** all'avvio occhi furtivi, poi la penna scrive "SneakyPen". Menu a carosello con icone 16x16. Barra di stato con batteria, USB e Wi-Fi. Durante le attese gli occhi si guardano intorno (task FreeRTOS separato), allo spegnimento si chiudono.
 - **Comandi:** tasto breve = scegli, tasto lungo (600 ms) = indietro. La barra sotto il titolo si riempie mentre tieni premuto.
@@ -49,20 +49,26 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 - **Taratura:** al primo avvio, in 3 passi (posizione di lettura, inclina a destra, inclina in giù). Si salva in NVS e si rifà da Impostazioni.
 - **Menu:** Chiedi a Gemini, Note, Wi-Fi, Impostazioni, Info, Spegni.
 - **Tastiera:** 3 righe x 16 tasti da 8x8 px nella parte bassa. Pagine minuscole, maiuscole e simboli con le accentate; tasti spazio, cancella e OK.
-- **Wi-Fi:** fino a 4 reti in NVS. Al primo avvio salva `DEFAULT_WIFI_SSID` da `secrets.h`. Il Wi-Fi si accende solo quando serve.
+- **Wi-Fi:** fino a 4 reti in NVS. Al primo avvio salva `DEFAULT_WIFI_SSID` da `secrets.h`. Il Wi-Fi si accende solo quando serve. Potenza di trasmissione fissa a 5 dBm (`WIFI_TX_QDBM` in `config.h`), reimpostata a ogni accensione: sopra ~8 dBm questa scheda non si connette (vedi "Problema 1").
 - **Gemini:** POST text/plain al worker `/ask` con l'header `X-Pen-Token`. La risposta si scorre e non viene salvata.
 - **Note:** su LittleFS (`/notes.txt`, una per riga, al massimo 50). Il menu Note ha Nuova nota, Scarica dal web e l'elenco (leggi, modifica, elimina).
-- **Deep sleep:** dopo 3 minuti, dal menu, oppure con batteria sotto 3,3 V. Si risveglia col tasto.
+- **Deep sleep:** dal menu Spegni o col comando `z`. Con `AUTO_SLEEP 1` anche dopo 3 minuti senza usarla e con batteria sotto 3,3 V; ora è 0 perché la batteria non c'è ancora. Si risveglia col tasto.
 
 ### Comandi seriali (115200, una riga per comando)
 
 | Comando | Risposta |
 |---|---|
-| `HELLO` | `SNEAKYPEN 0.3` |
+| `HELLO` | `SNEAKYPEN 0.3.2` |
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
-| `WIFI` oppure `WIFI 8.5` | scansione delle reti con RSSI, prova a connettersi alle reti salvate (eventualmente con potenza TX ridotta), stampa stato, motivo della disconnessione e RSSI, poi `END` |
+| `NET` oppure `NET p=7 n=5` | prova completa come la usa la penna: si connette alle reti salvate (potenza di `config.h`, oppure `p=` in dBm solo per la prova) e fa GET HTTPS al worker su `/inbox?peek=1`, che non svuota le note. Stampa tempi, RSSI, codice HTTP e byte, mai il contenuto. Finisce con `RIASSUNTO NET: Wi-Fi x/n, HTTPS 200 x/n` e `END` |
+| `WIFI [opzioni]` | diagnosi: scansione dettagliata (BSSID, canale, auth, cifratura, phy, paese), poi tentativi di connessione con tutti gli eventi, i motivi e la potenza letta dal driver. Opzioni: `p=8.5` (dBm), `ch=9`, `bssid`, `min=wpa`, `pmf=off\|cap\|req`, `ps=0\|1\|2`, `proto=b\|bg\|bgn`, `no11b`, `bw=20\|40`, `cc` (paese IT fisso), `all`, `n=3`, `t=12`, `log=0..3`, `cal`, `ssid=NOME`. Finisce con `RIASSUNTO` e `END` |
+| `AP [p=… ch=… t=…]` / `AP sweep ch=9 t=15` | la penna fa da access point `SneakyPen-TEST` (password casuale): dal PC si legge con che RSSI arrivano i beacon. `sweep` scende di potenza a gradini da 20 a 2 dBm |
+| `XTAL [ch=… t=…]` | errore del quarzo in ppm rispetto ai beacon dei router vicini |
+| `r` | motivo dell'ultimo reset e storia degli avvii, con il numero di brownout |
 | `i` / `t` / `c` / `b` / `z` / `h` | IMU grezza / inclinazione / taratura / batteria / deep sleep / aiuto |
+
+`WIFI p=…` e `AP` lasciano il driver alla potenza della prova; non è un problema perché l'uso normale e `NET` la reimpostano sempre.
 
 ## Worker Cloudflare (`worker/`)
 
@@ -80,24 +86,46 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 ## Problemi aperti
 
-### 1. Il Wi-Fi non si connette (priorità alta)
+### 1. Wi-Fi: funziona solo a bassa potenza (causa hardware RF)
 
-Risultato del comando `WIFI`:
+**Stato al 03/12, firmware 0.3.2:** la penna si connette al router TIM e parla col worker, con la potenza di trasmissione fissa a 5 dBm (`WIFI_TX_QDBM 20` in `config.h`). Con `NET n=10`: Wi-Fi 10/10, HTTPS 200 10/10, connessione + DHCP in 3,3-3,8 s, richiesta HTTPS in 0,6-1,0 s.
 
-```
-TIM-29635992   RSSI -61  canale 11  auth 3 (WPA2)
-Wi-Fi TIM-29635992: non connesso (stato 6, motivo 2, RSSI -70)
-con WIFI 8.5:  motivo 4      con WIFI 15:  motivo 2
-```
+Il sintomo era questo: la penna vede TIM-29635992 a -60 dBm (ora sul canale 9, non più 11), ma la connessione si ferma con motivo 2 (AUTH_EXPIRE) o 4 (ASSOC_EXPIRE). Il router non risponde alle trame della penna.
 
-- La penna **riceve** bene: vede le reti a -51/-61 dBm.
-- La connessione però si ferma all'autenticazione o all'associazione (motivo 2 AUTH_EXPIRE, motivo 4 ASSOC_EXPIRE). Il router non risponde, quindi probabilmente non riceve quello che trasmette la penna. Con una password sbagliata si vedrebbe invece il motivo 15 (4WAY_HANDSHAKE_TIMEOUT) o 204/202.
-- **Ipotesi principale: antenna non accordata.** Il Walsin RFANT3216120A5T da solo risuona intorno ai 2,9 GHz. **R16 deve essere un'induttanza da 6,8 nH 0402** (Murata LQG15HS6N8J02D, LCSC C77110) e non uno 0 Ω. Da verificare cosa è montato.
-- Altre cose da escludere:
-  - alimentazione: picco di corrente in trasmissione, si vedrebbe un BROWNOUT nel reset reason;
-  - `WiFi.setTxPower` chiamato prima di `WiFi.mode(WIFI_STA)`: nella prima prova a 8,5 dBm la scansione riportava ancora 80 qdBm, quindi va controllato che la potenza venga davvero applicata prima di `begin()`;
-  - compatibilità del router (WPA2/WPA3 misto, PMF): provare `WiFi.setMinSecurity(WIFI_AUTH_WPA_PSK)` e un hotspot del telefono a 2,4 GHz vicino alla penna. Su iPhone serve "Massimizza compatibilità", su Android la banda 2,4 GHz.
-- Prova consigliata: hotspot a 2,4 GHz a 20-30 cm. Se si connette lì ma non al router, è il link radio (antenna). Se non si connette neanche lì, è software o alimentazione.
+**Cause software escluse**
+
+- C'era un bug vero: `WiFi.setTxPower()` subito dopo `WiFi.mode(WIFI_STA)` non faceva niente, perché il core 3.3.7 la rifiuta finché lo STA non è partito (l'evento STA_START arriva dopo). Le vecchie prove "WIFI 8.5" erano quindi tutte a 20 dBm. Ora `wifiStaOn()` aspetta lo STA_START e `wifiPower()` usa `esp_wifi_set_max_tx_power` e rilegge il valore. Il driver ricorda l'ultima potenza anche a Wi-Fi spento, quindi la penna la reimposta a ogni accensione.
+- A 20 dBm (letti dal driver) non si connette mai. Non cambia niente con: `min=wpa` (`setMinSecurity`), `pmf=off`, `ps=0` (`setSleep(false)`), canale e BSSID fissi, paese IT fisso senza 802.11d, scansione di tutti i canali, calibrazione RF rifatta, e nemmeno con tutto insieme.
+- Reset: nessun brownout (comando `r`). Col solo USB il 3,3 V arriva da VBUS tramite D1 e l'AP2112K, non dal caricatore, quindi la batteria che manca non c'entra.
+- Il router non usa PMF: con `pmf=req` dà motivo 210, ed è normale.
+
+**L'unica cosa che cambia il risultato è la potenza**
+
+| Potenza TX (letta dal driver) | Risultato |
+|---|---|
+| 20 dBm | mai (motivi 2 e 205) |
+| 15 / 11 / 8,5 dBm | mai (motivi 2, 4 e 205) |
+| 7 dBm | `WIFI`: 10 su 10 al primo tentativo. `NET`: 5/5, HTTPS in 1,1-2,4 s. Con `no11b` (trame di gestione OFDM) non si connette |
+| 5 dBm | `NET`: 18/18, HTTPS in 0,6-1,0 s. Si connette anche con `no11b` |
+| 2 dBm | si connette, anche con `no11b` |
+
+**Misure RF**
+
+- Con `AP sweep ch=9 t=15` e il PC che scansiona ogni 5 s: da 20 a 11 dBm il PC **non vede mai** la rete SneakyPen-TEST, la vede solo da 8,5 dBm in giù (da -36 a -58 dBm). Quindi quello che la penna trasmette ad alta potenza non riesce a decodificarlo nessuno, non solo il router.
+- La ricezione è buona: penna e PC vedono il router a circa -60 dBm.
+- Con `XTAL` il quarzo della penna risulta a +10,9 ppm rispetto al router TIM, e tra +12 e +24 ppm rispetto ad altri router. È dentro la tolleranza, quindi non è la causa. La misura però è fatta in ricezione: durante la trasmissione la penna non può misurarlo.
+
+**Verdetto: è l'hardware RF, non il software.** Un'antenna solo poco efficiente farebbe perdere segnale a tutte le potenze, e alzare la potenza aiuterebbe. Qui succede il contrario: ad alta potenza il segnale si rompe, sotto ~8 dBm funziona. È il comportamento di un amplificatore che distorce, o oscilla, su un carico molto disadattato. Sulla scheda R16 è uno 0 Ω e C19 non è montato, quindi l'antenna non è accordata.
+
+**Da fare sull'hardware.** Dopo ogni modifica rifare `WIFI p=20 n=3`, `AP sweep ch=9 t=15` con la scansione dal PC, e `NET n=5`.
+
+1. Montare R16 come induttanza da 6,8 nH 0402 (Murata LQG15HS6N8J02D, LCSC C77110) e accordare C19, partendo dal datasheet Walsin e meglio ancora con un VNA. Se poi a 20 dBm si connette, rimettere `WIFI_TX_QDBM 0`.
+2. Se non basta:
+   - oscilloscopio su +3V3 (TP5) durante `AP p=20`, per vedere cali di tensione nei picchi di trasmissione;
+   - SDR o analizzatore di spettro vicino alla penna a 20 dBm: se lo spettro si allarga è l'amplificatore che distorce, se si sposta è il quarzo disturbato (Y1 è a ~7 mm dall'antenna).
+3. Prossima revisione del PCB: quarzo più lontano dall'antenna, pista d'antenna a 50 Ω con massa sotto, C15/C16 giusti per il quarzo (vedi `hardware.md`).
+
+A 5 dBm la portata è ridotta: lontano dal router la penna può vedere la rete ma non riuscire a connettersi. Si può salire a 7 dBm (`WIFI_TX_QDBM 28`, provando prima con `NET p=7`). Sopra 7 dBm non si connette.
 
 ### 2. Movimento IMU da affinare
 
@@ -106,7 +134,7 @@ con WIFI 8.5:  motivo 4      con WIFI 15:  motivo 2
 
 ### 3. Da fare
 
-- Provare la pagina note via cavo e via Wi-Fi (quando il Wi-Fi funzionerà).
+- Provare la pagina note via cavo e via Wi-Fi (il Wi-Fi ora funziona; `NET` prova già il collegamento col worker).
 - Foto + domanda con la camera, quando sarà montata (il worker accetta già image/jpeg).
 - HTTPS con `setInsecure()`: per il prodotto va verificato il certificato (bundle CA).
 - Centratura del buco del display nella scocca: c'era uno sketch di test con punti, cornice e righello (`Downloads\SneakyPen_S3\firmware\sneakypen_dots` sul PC).

@@ -4,6 +4,10 @@
 
 ESP32-S3FH4R2: 4 MB di flash QIO e 2 MB di PSRAM quad nel chip, quarzo da 40 MHz (Y1 SL201640M12P, C15/C16 = 18 pF). I GPIO 26-32 sono occupati da flash e PSRAM.
 
+- Attenzione: nella netlist e nella BOM di produzione C15/C16 sono da **12 pF**, non 18.
+- Se il quarzo vuole un carico di 12 pF (come fa pensare il codice "12P"), con 12 pF il carico è basso e il quarzo va un po' veloce. È compatibile con la misura `XTAL`: +11 ppm rispetto al router.
+- È dentro la tolleranza e non è la causa del problema Wi-Fi. Nella prossima revisione vanno però messi 18 pF, dopo averli verificati col datasheet del quarzo.
+
 ## Pin
 
 | Funzione | GPIO | Note |
@@ -41,6 +45,9 @@ ESP32-S3FH4R2: 4 MB di flash QIO e 2 MB di PSRAM quad nel chip, quarzo da 40 MHz
 
 - Walsin RFANT3216120A5T (il Johanson 2450AT18A100E è esaurito). Da solo risuona a ~2,9 GHz.
 - **R16 va montata come induttanza da 6,8 nH 0402 (Murata LQG15HS6N8J02D, LCSC C77110) al posto dello 0 Ω.** Il valore va affinato con un VNA o confrontando l'RSSI. C19 fa parte della rete di accordo.
+- Sulla scheda attuale R16 è uno 0 Ω e C19 non è montato. Il risultato (03/12) è che la penna trasmette pulito solo fino a ~7 dBm: da 8,5 dBm in su né il router né il PC decodificano le sue trame. Per questo il firmware limita la potenza a 5 dBm (`WIFI_TX_QDBM`). Misure e prove sono in `HANDOFF.md`, "Problema 1".
+- Nelle BOM di produzione AE1 è ancora indicato come Johanson 2450AT18A100: controllare quale antenna è davvero montata.
+- Il quarzo Y1 è a ~6 mm da R16/C19 e a ~7 mm dall'antenna.
 - Antenna in fondo al PCB con 4,8 mm di zona senza rame. Nella versione da 71 mm la pista dell'antenna corre per ~12 mm senza massa sotto.
 - La batteria vicino all'antenna può far perdere 5-10 dB: tenerla ad almeno 5-10 mm.
 
