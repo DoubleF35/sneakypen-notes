@@ -1,8 +1,10 @@
-# SneakyPen · note
+# SneakyPen
 
-Pagina per mettere note sulla SneakyPen:
+Firmware, server e pagina note della SneakyPen, la penna AI con ESP32-S3.
 
-- **Con il cavo USB:** Chrome o Edge (Web Serial). Le note vanno subito sulla penna.
-- **Via Wi-Fi:** la nota passa dal worker Cloudflare; sulla penna si scarica da *Note → Scarica dal web*.
+- **Pagina note:** https://federicofassio.it/sneakypen-notes/ (`index.html`). Mette note sulla penna col cavo USB (Chrome/Edge, Web Serial) o via Wi-Fi (sulla penna: *Note → Scarica dal web*).
+- **Firmware:** `firmware/SneakyPen/` (v0.3: menu con icone, tastiera mossa con l'IMU, Wi-Fi, note, domande a Gemini).
+- **Worker Cloudflare:** `worker/` (domande a Gemini e note in arrivo dalla pagina).
+- **Stato e problemi aperti:** `docs/HANDOFF.md`. **Hardware:** `docs/hardware.md`.
 
-Il codice della penna non sta nel repo: lo scrivi nella pagina e resta nel tuo browser.
+I segreti (token della penna, password Wi-Fi, chiave Gemini) non stanno nel repo: vedi `firmware/SneakyPen/secrets.h.example`.
