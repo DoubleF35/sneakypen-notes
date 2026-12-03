@@ -4,7 +4,7 @@
 // token del worker e Wi-Fi di fabbrica: in secrets.h (non sta nel repo, vedi secrets.h.example)
 #include "secrets.h"
 
-#define FW_VERSION      "0.3.2"
+#define FW_VERSION      "0.3.5"
 
 // worker Cloudflare che parla con Gemini (la chiave Gemini sta solo li')
 #define WORKER_URL      "https://sneakypen-ai.fedefas-210.workers.dev/ask"
@@ -26,6 +26,8 @@
 
 // movimento: inclinazione (in g rispetto alla posizione di partenza)
 #define NAV_DEAD        0.25f  // inclinazione che fa fare un passo (~15 gradi)
+#define NAV_FAR         0.55f  // tastiera: inclinazione forte (~33 gradi) = il cursore continua ad avanzare
+#define NAV_REPEAT_MS   500    // tastiera: con l'inclinazione forte avanza di un tasto ogni 0,5 s
 #define NAV_HOLD_MS     120    // l'inclinazione deve durare cosi' tanto prima del primo passo
 #define BTN_LONG_MS     600    // pressione lunga = indietro
 #define IMU_ALPHA       0.12f  // filtro: piu' basso = piu' stabile ma piu' lento

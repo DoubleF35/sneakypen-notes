@@ -89,90 +89,114 @@ counter($("usbText"), $("usbCount"));
 counter($("webText"), $("webCount"));
 
 // ---------------------------------------------------------------- cavo (Web Serial)
-let port, writer, lines = [], waiters = [];
+let port = null, reader = null, writer = null, piped = null, penName = "";
+let lines = [], waiters = [], queue = Promise.resolve(), busy = false;
 
-async function readLoop() {
-  const decoder = new TextDecoderStream();
-  port.readable.pipeTo(decoder.writable).catch(() => {});
-  const reader = decoder.readable.getReader();
+// legge le righe che arrivano dalla penna finche' la porta resta aperta
+async function readLoop(r) {
   let buf = "";
   try {
     for (;;) {
-      const { value, done } = await reader.read();
+      const { value, done } = await r.read();
       if (done) break;
       buf += value;
       let i;
-      while ((i = buf.search(/\r?\n/)) >= 0) {
-        const line = buf.slice(0, i); buf = buf.slice(i + 1).replace(/^\n/, "");
-        lines.push(line);
+      while ((i = buf.indexOf("\n")) >= 0) {
+        lines.push(buf.slice(0, i).replace(/\r$/, "").replace(/\0/g, ""));
+        buf = buf.slice(i + 1);
         waiters.forEach((w) => w());
       }
     }
   } catch (e) {}
-  disconnected();
+  if (r === reader) closePort("la penna si è scollegata", "err");   // cavo staccato o penna riavviata
 }
 
-// manda un comando e aspetta la riga finale (fine = funzione che riconosce l'ultima riga)
-async function command(cmd, isEnd, timeout = 3000) {
-  lines = [];
-  await writer.write(new TextEncoder().encode(cmd + "\n"));
+// manda un comando e aspetta la riga finale (isEnd riconosce l'ultima riga). Un comando alla volta:
+// se ne partissero due insieme, uno potrebbe prendersi le righe dell'altro.
+function command(cmd, isEnd, timeout = 4000) {
+  const job = queue.then(() => sendAndWait(cmd, isEnd, timeout));
+  queue = job.catch(() => {});
+  return job;
+}
+
+function sendAndWait(cmd, isEnd, timeout) {
   return new Promise((resolve, reject) => {
+    if (!writer) { reject(new Error("penna non collegata")); return; }
     const got = [];
-    const t = setTimeout(() => { waiters = waiters.filter((w) => w !== check); reject(new Error("la penna non risponde")); }, timeout);
+    const done = (err) => { clearTimeout(t); waiters = waiters.filter((w) => w !== check); if (err) reject(err); else resolve(got); };
+    const t = setTimeout(() => done(new Error("la penna non risponde: se sta usando il Wi-Fi aspetta e premi Aggiorna")), timeout);
     function check() {
       while (lines.length) {
         const l = lines.shift();
         got.push(l);
-        if (isEnd(l)) { clearTimeout(t); waiters = waiters.filter((w) => w !== check); resolve(got); return; }
+        if (isEnd(l)) { done(); return; }
       }
     }
+    lines = [];   // quello che e' arrivato prima del comando non c'entra
     waiters.push(check);
-    check();
+    writer.write(new TextEncoder().encode(cmd + "\n")).catch((e) => done(e));
   });
 }
 const isOkErr = (l) => l.startsWith("OK") || l.startsWith("ERR");
 
+function updateButtons() {
+  const on = !!writer;
+  $("connect").disabled = busy;
+  $("usbAdd").disabled = $("reload").disabled = !on || busy;
+  document.querySelectorAll("#usbList button").forEach((b) => b.disabled = !on || busy);
+}
+function setBusy(b) { busy = b; updateButtons(); }
+
 async function connect() {
   if (!("serial" in navigator)) { setStatus($("usbStatus"), "questo browser non supporta Web Serial: usa Chrome o Edge", "err"); return; }
+  let p;
+  try { p = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] }); }
+  catch (e) { return; }   // finestra chiusa senza scegliere la porta
+  setBusy(true);
   try {
-    port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
-    await port.open({ baudRate: 115200 });
-    try { await port.setSignals({ dataTerminalReady: true, requestToSend: false }); } catch (e) {}
-    writer = port.writable.getWriter();
-    readLoop();
+    try { await p.open({ baudRate: 115200 }); }
+    catch (e) { throw new Error("non riesco ad aprire la porta: la sta usando un altro programma (monitor seriale, Arduino IDE)?"); }
+    try { await p.setSignals({ dataTerminalReady: true, requestToSend: false }); } catch (e) {}
+    port = p;
+    const dec = new TextDecoderStream();
+    piped = p.readable.pipeTo(dec.writable).catch(() => {});
+    reader = dec.readable.getReader();
+    writer = p.writable.getWriter();
+    readLoop(reader);
     setStatus($("usbStatus"), "collego...");
     let hello;
-    for (let i = 0; i < 6 && !hello; i++) {   // se la penna si e' riavviata, riprovo
+    for (let i = 0; i < 8 && !hello; i++) {   // se la penna si e' appena riavviata, riprovo
       try { hello = (await command("HELLO", (l) => l.startsWith("SNEAKYPEN"), 800)).pop(); } catch (e) {}
     }
-    if (!hello) throw new Error("la penna non risponde (firmware 0.3 o piu' recente?)");
-    setStatus($("usbStatus"), "collegata · " + hello.replace("SNEAKYPEN", "firmware"), "ok");
+    if (!hello) throw new Error("la penna non risponde (firmware 0.3 o più recente?)");
+    penName = "collegata · " + hello.replace("SNEAKYPEN", "firmware");
+    setStatus($("usbStatus"), penName, "ok");
     $("usbDot").classList.add("on");
-    $("usbAdd").disabled = $("reload").disabled = false;
     $("connect").textContent = "Scollega";
     await loadPen();
   } catch (e) {
-    setStatus($("usbStatus"), e.message || String(e), "err");
-    disconnected();
-  }
+    await closePort(e.message || String(e), "err");
+  } finally { setBusy(false); }
 }
 
-async function disconnect() {
-  try { writer && writer.releaseLock(); } catch (e) {}
-  try { port && await port.close(); } catch (e) {}
-  disconnected();
-}
-
-function disconnected() {
-  port = null; writer = null;
+// chiude davvero la porta: prima si ferma la lettura e si libera la scrittura, altrimenti
+// port.close() rifiuta (stream bloccati) e la porta resta aperta fino alla chiusura della pagina
+async function closePort(msg, kind) {
+  const p = port, r = reader, w = writer, pd = piped;
+  port = reader = writer = piped = null;
+  lines = []; waiters = [];
+  try { if (r) await r.cancel(); } catch (e) {}
+  try { if (pd) await pd; } catch (e) {}
+  try { if (w) w.releaseLock(); } catch (e) {}
+  try { if (p) await p.close(); } catch (e) {}
   $("usbDot").classList.remove("on");
-  $("usbAdd").disabled = $("reload").disabled = true;
   $("connect").textContent = "Collega penna";
-  if ($("usbStatus").className.indexOf("err") < 0) setStatus($("usbStatus"), "non collegata");
+  setStatus($("usbStatus"), msg || "non collegata", kind);
+  updateButtons();
 }
 
 async function loadPen() {
-  const got = await command("NOTES", (l) => l === "END", 4000);
+  const got = await command("NOTES", (l) => l === "END", 5000);
   const notes = got.filter((l) => l.startsWith("NOTE ")).map((l) => {
     const m = l.match(/^NOTE (\d+) (.*)$/); return m ? { i: +m[1], t: m[2] } : null;
   }).filter(Boolean);
@@ -192,25 +216,37 @@ async function loadPen() {
     del.onclick = () => run(() => command("DEL " + n.i, isOkErr));
     li.append(t, edit, del); ul.append(li);
   }
+  updateButtons();
 }
 
+// esegue un comando (se c'e') e poi rilegge le note; true se e' andato tutto bene
 async function run(fn) {
+  if (busy) return false;
+  setBusy(true);
   try {
-    const r = (await fn()).pop();
-    if (r.startsWith("ERR")) throw new Error(r.slice(4));
+    if (fn) {
+      const r = (await fn()).pop();
+      if (r.startsWith("ERR")) throw new Error("la penna dice: " + (r.slice(4) || "errore"));
+    }
     await loadPen();
-  } catch (e) { setStatus($("usbStatus"), e.message, "err"); }
+    setStatus($("usbStatus"), penName, "ok");
+    return true;
+  } catch (e) {
+    setStatus($("usbStatus"), e.message, "err");
+    return false;
+  } finally { setBusy(false); }
 }
 
-$("connect").onclick = () => port ? disconnect() : connect();
-$("reload").onclick = () => run(async () => { await loadPen(); return ["OK"]; });
+$("connect").onclick = () => port ? closePort() : connect();
+$("reload").onclick = () => run(null);
 $("usbAdd").onclick = async () => {
   const v = $("usbText").value.replace(/\s+/g, " ").trim();
   if (!v) return;
-  await run(() => command("ADD " + v, isOkErr));
-  $("usbText").value = ""; $("usbText").dispatchEvent(new Event("input"));
+  if (await run(() => command("ADD " + v, isOkErr))) {   // il testo si cancella solo se e' arrivato sulla penna
+    $("usbText").value = ""; $("usbText").dispatchEvent(new Event("input"));
+  }
 };
-if ("serial" in navigator) navigator.serial.addEventListener("disconnect", () => disconnected());
+if ("serial" in navigator) navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) closePort("la penna si è scollegata", "err"); });
 
 // ---------------------------------------------------------------- Wi-Fi (passa dal worker)
 $("token").value = localStorage.getItem("sneakypen-token") || "";

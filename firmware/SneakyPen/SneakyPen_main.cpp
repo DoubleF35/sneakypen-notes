@@ -177,7 +177,7 @@ bool imuRead(float gv[3]) {
   return true;
 }
 
-struct AxisNav { bool active = false; uint32_t since = 0; };
+struct AxisNav { bool active = false, repeating = false; uint32_t since = 0, last = 0, farSince = 0; };
 AxisNav nvX, nvY;
 
 void navReset() {
@@ -185,25 +185,37 @@ void navReset() {
   nvX = AxisNav(); nvY = AxisNav();
 }
 
-// un'inclinazione = un passo. Per il passo dopo bisogna tornare dritti.
-static int navAxis(float d, AxisNav& n) {
+// Un'inclinazione = un passo (+-1). Per il passo dopo bisogna tornare dritti.
+// Con repeat = true (tastiera), finche' l'inclinazione resta forte (oltre NAV_FAR) il passo si ripete
+// ogni NAV_REPEAT_MS; n.repeating dice se l'ultimo passo e' una ripetizione. Tornando dritti si ferma.
+static int navAxis(float d, AxisNav& n, bool repeat = false) {
   float a = fabsf(d);
   uint32_t now = millis();
+  int dir = d > 0 ? 1 : -1;
   if (n.active) {
-    if (a < NAV_DEAD * 0.5f) n.active = false;
-    return 0;
+    if (a < NAV_DEAD * 0.5f) { n.active = n.repeating = false; n.farSince = 0; return 0; }
+    if (!repeat || a < NAV_FAR) { n.farSince = 0; return 0; }
+    if (!n.farSince) { n.farSince = now; return 0; }
+    if (now - n.farSince < NAV_HOLD_MS || now - n.last < NAV_REPEAT_MS) return 0;
+    n.last = now;
+    n.repeating = true;
+    activity();
+    return dir;
   }
   if (a < NAV_DEAD) { n.since = 0; return 0; }
   if (!n.since) { n.since = now; return 0; }
   if (now - n.since < NAV_HOLD_MS) return 0;
   n.since = 0;
   n.active = true;
+  n.repeating = false;
+  n.last = now;
   activity();
-  return d > 0 ? 1 : -1;
+  return dir;
 }
 float tiltX() { return sgX * (acc[axX] - refAcc[axX]); }
 float tiltY() { return sgY * (acc[axY] - refAcc[axY]); }
 int navX() { return navAxis(tiltX(), nvX); }   // +1 = destra
+int navXRep() { return navAxis(tiltX(), nvX, true); }   // come navX, ma tenendo forte il passo si ripete
 int navY() { return navAxis(tiltY(), nvY); }   // +1 = giu'
 int navAny() { int d = navX(); return d ? d : navY(); }
 
@@ -414,17 +426,23 @@ void msg(const String& title, const String& l1, const String& l2 = "", const Str
   }
 }
 
-// lista verticale con barra di selezione animata: indice scelto o -1 (indietro)
-int listSelect(const String& title, const std::vector<String>& items, int sel = 0) {
+uint32_t notesVer = 0;   // cresce a ogni modifica delle note dal cavo: la lista aperta sulla penna si ridisegna
+int listSel = 0;         // voce su cui era listSelect quando e' uscita con -2
+
+// lista verticale con barra di selezione animata: indice scelto, -1 (indietro) oppure -2 se *watch
+// cambia mentre la lista e' aperta (chi chiama ricarica le voci e riapre la lista da listSel)
+int listSelect(const String& title, const std::vector<String>& items, int sel = 0, const uint32_t* watch = nullptr) {
   int n = items.size();
   if (n == 0) return -1;
   if (sel < 0 || sel >= n) sel = 0;
   int top = sel > 0 ? sel - 1 : 0;
   float barY = 10 + (sel - top) * 11;
   uint32_t last = millis();
+  uint32_t w0 = watch ? *watch : 0;
   navReset();
   for (;;) {
     tick();
+    if (watch && *watch != w0) { listSel = sel; return -2; }
     int d = navAny();
     if (d) sel = (sel + d + n) % n;
     Ev e = btnPoll();
@@ -568,12 +586,20 @@ void drawKey(int col, int row, const char* k, int page) {
 bool keyboardInput(const String& title, String& txt, size_t maxLen) {
   int kx = 0, ky = 0, page = 0;
   float cx = 0, cy = 0;
+  bool snapX = false;   // il cursore ha fatto il giro della riga: salta invece di scivolare
   uint32_t last = millis(), tType = 0;
   navReset();
   for (;;) {
     tick();
-    int dx = navX(), dy = navY();
-    if (dx) kx = (kx + dx + KC) % KC;
+    int dx = navXRep(), dy = navY();
+    if (dx) {
+      int nk = kx + dx;
+      if (nk < 0 || nk >= KC) {
+        if (nvX.repeating) nk = kx;   // passo ripetuto: si ferma in fondo alla riga
+        else snapX = true;            // passo singolo: fa il giro e ricomincia dall'altra parte
+      }
+      kx = (nk + KC) % KC;
+    }
     if (dy) ky = (ky + dy + KR) % KR;
     const char* const* tbl = page == 0 ? KB_LO : page == 1 ? KB_UP : KB_SY;
     Ev e = btnPoll();
@@ -593,8 +619,8 @@ bool keyboardInput(const String& title, String& txt, size_t maxLen) {
     }
     if (frameDue()) {
       uint32_t now = millis();
-      // il cursore scivola da un tasto all'altro (salto diretto se fa il giro)
-      if (fabsf(kx * 8 - cx) > 40) cx = kx * 8;
+      // il cursore scivola da un tasto all'altro; se fa il giro della riga salta diretto
+      if (snapX) { cx = kx * 8; snapX = false; }
       if (fabsf(ky * 8 - cy) > 12) cy = ky * 8;
       cx = approach(cx, kx * 8, now - last, 35);
       cy = approach(cy, ky * 8, now - last, 35);
@@ -907,6 +933,7 @@ int fetchInbox(std::vector<String>& notes) {
   wifiOff();
   activity();
   if (code != 200) { msg("Note", "Errore " + String(code), "", "tasto per uscire"); return -1; }
+  loadNotes(notes);   // ricarico: intanto le note possono essere cambiate dal cavo
   int added = 0, from = 0;
   while (from < (int)body.length() && notes.size() < MAX_NOTES) {
     int nl = body.indexOf('\n', from);
@@ -919,6 +946,14 @@ int fetchInbox(std::vector<String>& notes) {
   return added;
 }
 
+// dove sta la nota "orig" dopo aver ricaricato: di solito ancora in "i", ma dal cavo ne possono
+// essere arrivate o sparite altre mentre la penna la mostrava; -1 se non c'e' piu'
+int findNote(const std::vector<String>& notes, const String& orig, int i) {
+  if (i >= 0 && i < (int)notes.size() && notes[i] == orig) return i;
+  for (int k = 0; k < (int)notes.size(); k++) if (notes[k] == orig) return k;
+  return -1;
+}
+
 void notesMenu() {
   if (!fsOk) { msg("Note", "Memoria note", "non disponibile", "tasto per uscire"); return; }
   std::vector<String> notes;
@@ -929,11 +964,14 @@ void notesMenu() {
     items.push_back("+ Nuova nota");
     items.push_back("Scarica dal web");
     for (auto& n : notes) items.push_back(n);
-    sel = listSelect("Note (" + String(notes.size()) + ")", items, sel);
+    sel = listSelect("Note (" + String(notes.size()) + ")", items, sel, &notesVer);
+    if (sel == -2) { sel = listSel; Serial.println("note cambiate dal cavo: aggiorno la lista"); continue; }
     if (sel < 0) return;
     if (sel == 0) {
       if (notes.size() >= MAX_NOTES) { msg("Note", "Troppe note:", "cancellane qualcuna", "tasto per uscire"); continue; }
       if (keyboardInput("Nuova nota", draftNote, MAX_TEXT_LEN) && draftNote.length()) {
+        loadNotes(notes);   // mentre scrivevi ne possono essere arrivate dal cavo: non le perdo
+        if (notes.size() >= MAX_NOTES) { msg("Note", "Troppe note:", "cancellane qualcuna", "tasto per uscire"); continue; }
         notes.insert(notes.begin(), draftNote);
         draftNote = "";
         if (!saveNotes(notes)) msg("Note", "Errore nel salvare", "", "tasto per uscire");
@@ -949,17 +987,20 @@ void notesMenu() {
       continue;
     }
     int i = sel - 2;
+    String orig = notes[i];
     int a = listSelect("Nota", {"Leggi", "Modifica", "Elimina"});
-    if (a == 0) textView(notes[i]);
+    if (a == 0) textView(orig);
     else if (a == 1) {
-      String t = notes[i];
+      String t = orig;
       if (keyboardInput("Nota", t, 400)) {
         loadNotes(notes);
-        if (i < (int)notes.size()) { if (t.length()) notes[i] = t; else notes.erase(notes.begin() + i); saveNotes(notes); }
+        int j = findNote(notes, orig, i);
+        if (j >= 0) { if (t.length()) notes[j] = t; else notes.erase(notes.begin() + j); saveNotes(notes); }
       }
     } else if (a == 2 && confirm("Elimino la nota?")) {
       loadNotes(notes);
-      if (i < (int)notes.size()) { notes.erase(notes.begin() + i); saveNotes(notes); }
+      int j = findNote(notes, orig, i);
+      if (j >= 0) { notes.erase(notes.begin() + j); saveNotes(notes); }
       sel = 0;
     }
   }
@@ -1690,7 +1731,9 @@ void serialLine(String l) {
     if (!t.length() || notes.size() >= MAX_NOTES) { Serial.println("ERR piena o vuota"); return; }
     if (t.length() > 400) t = t.substring(0, 400);
     notes.insert(notes.begin(), t);
-    Serial.println(saveNotes(notes) ? "OK " + String(notes.size()) : "ERR salvataggio");
+    bool ok = saveNotes(notes);
+    if (ok) notesVer++;
+    Serial.println(ok ? "OK " + String(notes.size()) : "ERR salvataggio");
     activity();
     return;
   }
@@ -1702,7 +1745,9 @@ void serialLine(String l) {
     if (i < 0 || i >= (int)notes.size()) { Serial.println("ERR indice"); return; }
     if (l[0] == 'D') notes.erase(notes.begin() + i);
     else { String t = sp < 0 ? "" : rest.substring(sp + 1); t.trim(); if (!t.length()) { Serial.println("ERR vuota"); return; } notes[i] = t; }
-    Serial.println(saveNotes(notes) ? "OK" : "ERR salvataggio");
+    bool ok = saveNotes(notes);
+    if (ok) notesVer++;
+    Serial.println(ok ? "OK" : "ERR salvataggio");
     activity();
     return;
   }

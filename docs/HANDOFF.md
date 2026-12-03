@@ -20,7 +20,7 @@ Penna AI per studenti (anche DSA). Si scrive una domanda (in futuro si fotografa
 | Cartella | Cosa |
 |---|---|
 | `index.html` | Pagina note (GitHub Pages: https://federicofassio.it/sneakypen-notes/) |
-| `firmware/SneakyPen/` | Firmware v0.3.2 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
+| `firmware/SneakyPen/` | Firmware v0.3.5 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
 | `worker/` | Worker Cloudflare `sneakypen-ai` (Gemini + note dalla pagina web) |
 | `docs/` | Questo documento e le note hardware |
 
@@ -41,24 +41,31 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 - Finché non c'è la batteria `AUTO_SLEEP` è 0 (`config.h`): la penna non va in deep sleep da sola, solo dal menu Spegni o col comando `z`. Se l'upload dice che COM7 non esiste, è in deep sleep: premi il tasto.
 - Il codice sta in un `.cpp` e non nell'`.ino` perché i prototipi generati in automatico dall'IDE rompevano i tipi (AxisNav, Ev, Net).
 
-## Cosa fa il firmware v0.3.2
+## Cosa fa il firmware v0.3.5
 
 - **Grafica (U8g2):** all'avvio occhi furtivi, poi la penna scrive "SneakyPen". Menu a carosello con icone 16x16. Barra di stato con batteria, USB e Wi-Fi. Durante le attese gli occhi si guardano intorno (task FreeRTOS separato), allo spegnimento si chiudono.
 - **Comandi:** tasto breve = scegli, tasto lungo (600 ms) = indietro. La barra sotto il titolo si riempie mentre tieni premuto.
-- **Movimento a scatti:** un'inclinazione oltre ~15° (0,25 g rispetto alla posizione di partenza, tenuta 120 ms) fa un passo. Per il passo dopo bisogna tornare dritti. Il riferimento segue piano la mano quando la penna è quasi dritta. Parametri in `config.h`: `NAV_DEAD`, `NAV_HOLD_MS`, `IMU_ALPHA`.
+- **Movimento a scatti:** un'inclinazione oltre ~15° (0,25 g rispetto alla posizione di partenza, tenuta 120 ms) fa un passo. Per il passo dopo bisogna tornare dritti. Il riferimento segue piano la mano quando la penna è quasi dritta. Parametri in `config.h`: `NAV_DEAD`, `NAV_FAR` e `NAV_REPEAT_MS` (solo tastiera, vedi sotto), `NAV_HOLD_MS`, `IMU_ALPHA`.
 - **Taratura:** al primo avvio, in 3 passi (posizione di lettura, inclina a destra, inclina in giù). Si salva in NVS e si rifà da Impostazioni.
 - **Menu:** Chiedi a Gemini, Note, Wi-Fi, Impostazioni, Info, Spegni.
 - **Tastiera:** 3 righe x 16 tasti da 8x8 px nella parte bassa. Pagine minuscole, maiuscole e simboli con le accentate; tasti spazio, cancella e OK.
+  - In orizzontale un'inclinazione piccola sposta di un tasto.
+  - Tenendo un'inclinazione forte, oltre ~33° (`NAV_FAR`, 0,55 g), dopo il primo passo il cursore avanza di un tasto ogni 0,5 s (`NAV_REPEAT_MS`). In fondo alla riga si ferma; tornando dritti si ferma dov'è.
+  - Il passo singolo invece fa il giro: dall'ultimo tasto della riga si passa al primo.
+  - I menu restano a un passo per inclinazione.
 - **Wi-Fi:** fino a 4 reti in NVS. Al primo avvio salva `DEFAULT_WIFI_SSID` da `secrets.h`. Il Wi-Fi si accende solo quando serve. Potenza di trasmissione fissa a 5 dBm (`WIFI_TX_QDBM` in `config.h`), reimpostata a ogni accensione: sopra ~8 dBm questa scheda non si connette (vedi "Problema 1").
 - **Gemini:** POST text/plain al worker `/ask` con l'header `X-Pen-Token`. La risposta si scorre e non viene salvata.
 - **Note:** su LittleFS (`/notes.txt`, una per riga, al massimo 50). Il menu Note ha Nuova nota, Scarica dal web e l'elenco (leggi, modifica, elimina).
+  - Se le note cambiano dal cavo (`ADD`/`SET`/`DEL`) mentre la lista è aperta, la lista sulla penna si ridisegna da sola. Sulla seriale compare "note cambiate dal cavo: aggiorno la lista".
+  - Nuova nota e Scarica dal web ricaricano le note prima di salvare, così non sovrascrivono quelle arrivate dal cavo.
+  - Modifica ed Elimina ritrovano la nota giusta anche se nel frattempo ne sono arrivate altre.
 - **Deep sleep:** dal menu Spegni o col comando `z`. Con `AUTO_SLEEP 1` anche dopo 3 minuti senza usarla e con batteria sotto 3,3 V; ora è 0 perché la batteria non c'è ancora. Si risveglia col tasto.
 
 ### Comandi seriali (115200, una riga per comando)
 
 | Comando | Risposta |
 |---|---|
-| `HELLO` | `SNEAKYPEN 0.3.2` |
+| `HELLO` | `SNEAKYPEN 0.3.5` |
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
 | `NET` oppure `NET p=7 n=5` | prova completa come la usa la penna: si connette alle reti salvate (potenza di `config.h`, oppure `p=` in dBm solo per la prova) e fa GET HTTPS al worker su `/inbox?peek=1`, che non svuota le note. Stampa tempi, RSSI, codice HTTP e byte, mai il contenuto. Finisce con `RIASSUNTO NET: Wi-Fi x/n, HTTPS 200 x/n` e `END` |
@@ -80,9 +87,15 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 ## Pagina note (`index.html`)
 
-- **Cavo:** Web Serial (Chrome o Edge), filtro USB VID 0x303A. Usa i comandi `HELLO`/`NOTES`/`ADD`/`SET`/`DEL`.
+- **Cavo:** Web Serial (Chrome o Edge), filtro USB VID 0x303A. Usa i comandi `HELLO`/`NOTES`/`ADD`/`SET`/`DEL`, un comando alla volta. Durante un'operazione i pulsanti sono disabilitati.
+- **Scollega** chiude davvero la porta: prima ferma la lettura, poi libera la scrittura e infine chiude. Prima del 03/12 `port.close()` falliva perché la lettura era ancora agganciata, e COM7 restava occupata finché non si chiudeva la scheda. Lo stesso succedeva dopo un collegamento non riuscito.
 - **Wi-Fi:** passa da `/inbox` del worker. Il codice da scrivere nella pagina è il `PEN_TOKEN` e resta nel localStorage del browser.
-- Non ancora provata con la penna: si è provato solo il worker dal PC.
+- **Prove del 03/12:**
+  - il protocollo via cavo è stato provato con la penna da uno script con gli stessi segnali, comandi e tempi della pagina (risposte in ~60 ms);
+  - la logica della pagina è stata provata con una penna simulata;
+  - in Chrome con la penna vera, via cavo, funziona (pagina aperta da localhost);
+  - manca la prova di "Scarica dal web".
+- Se la penna è occupata (per esempio col Wi-Fi), la pagina dice "la penna non risponde": basta premere Aggiorna quando ha finito. Durante le operazioni Wi-Fi la penna non legge la seriale.
 
 ## Problemi aperti
 
@@ -130,11 +143,13 @@ A 5 dBm la portata è ridotta: lontano dal router la penna può vedere la rete m
 ### 2. Movimento IMU da affinare
 
 - Con la ripetizione continua (versione 0.1) il cursore "si muoveva da solo". Ora è a scatti; da provare sulla penna.
+- Tastiera con inclinazione forte: nella 0.3.4 portava subito in fondo alla riga ed era troppo veloce. Dalla 0.3.5 avanza di un tasto ogni 0,5 s finché tieni inclinato. Soglia (0,55 g) e velocità (0,5 s) confermate il 03/12/2026.
+- Si regola in `config.h`: `NAV_FAR` è la soglia, `NAV_REPEAT_MS` la velocità. Il comando `t` stampa l'inclinazione (in g) mentre muovi la penna, così si vede a quanto arrivi.
 - Taratura salvata: X = asse 1 (segno -1), Y = asse 2 (segno +1). Se le direzioni sono sbagliate, si rifà da Impostazioni.
 
 ### 3. Da fare
 
-- Provare la pagina note via cavo e via Wi-Fi (il Wi-Fi ora funziona; `NET` prova già il collegamento col worker).
+- Provare "Scarica dal web": note mandate dalla pagina e scaricate dalla penna via Wi-Fi. `NET` prova già il collegamento col worker. La pagina pubblicata su GitHub Pages si aggiorna solo quando la correzione arriva su `main`.
 - Foto + domanda con la camera, quando sarà montata (il worker accetta già image/jpeg).
 - HTTPS con `setInsecure()`: per il prodotto va verificato il certificato (bundle CA).
 - Centratura del buco del display nella scocca: c'era uno sketch di test con punti, cornice e righello (`Downloads\SneakyPen_S3\firmware\sneakypen_dots` sul PC).
