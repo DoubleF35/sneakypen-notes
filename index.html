@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SneakyPen · Note</title>
+<style>
+  :root { --bg:#0e0f11; --card:#17191c; --line:#2a2d32; --text:#eceef0; --muted:#8b9096; --accent:#7cf2b4; --err:#ff7a7a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 28px 18px 60px; }
+  header { display:flex; align-items:center; gap:14px; margin-bottom: 22px; }
+  .eyes { display:flex; gap:6px; }
+  .eye { width:22px; height:16px; background:var(--text); border-radius:50%; position:relative; overflow:hidden; }
+  .eye::after { content:""; position:absolute; width:7px; height:7px; background:var(--bg); border-radius:50%; top:5px; left:7px; animation: look 4s ease-in-out infinite; }
+  .eye::before { content:""; position:absolute; left:0; right:0; top:0; height:6px; background:var(--bg); z-index:1; }
+  @keyframes look { 0%,20%{left:7px} 30%,45%{left:2px} 55%,70%{left:12px} 80%,100%{left:7px} }
+  h1 { font-size: 22px; margin:0; letter-spacing:.2px; }
+  h1 span { color: var(--muted); font-weight: 400; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:18px; }
+  .card h2 { font-size:16px; margin:0 0 4px; display:flex; align-items:center; gap:8px; }
+  .hint { color:var(--muted); font-size:13px; margin:0 0 14px; }
+  textarea, input { width:100%; background:#0f1113; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:10px 12px; font:inherit; }
+  textarea { min-height: 80px; resize: vertical; }
+  textarea:focus, input:focus { outline: none; border-color: var(--accent); }
+  .row { display:flex; gap:10px; align-items:center; margin-top:10px; flex-wrap: wrap; }
+  button { background:var(--accent); color:#06120c; border:0; border-radius:10px; padding:9px 16px; font:inherit; font-weight:600; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); font-weight:500; }
+  button:disabled { opacity:.4; cursor:default; }
+  .status { font-size:13px; color:var(--muted); }
+  .status.ok { color:var(--accent); } .status.err { color:var(--err); }
+  .dot { width:8px; height:8px; border-radius:50%; background:#555; display:inline-block; }
+  .dot.on { background:var(--accent); box-shadow:0 0 8px var(--accent); }
+  ul { list-style:none; padding:0; margin:14px 0 0; }
+  li { border-top:1px solid var(--line); padding:10px 0; display:flex; gap:10px; align-items:flex-start; }
+  li .t { flex:1; white-space:pre-wrap; word-break:break-word; }
+  li .t[contenteditable="true"] { outline:1px solid var(--accent); border-radius:6px; padding:2px 6px; }
+  li button { padding:5px 10px; font-size:13px; }
+  .count { color:var(--muted); font-size:12px; text-align:right; margin-top:4px; }
+  .empty { color:var(--muted); font-size:13px; padding:10px 0; }
+  footer { color:var(--muted); font-size:12px; text-align:center; margin-top:26px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyes"><div class="eye"></div><div class="eye"></div></div>
+    <h1>SneakyPen <span>· note</span></h1>
+  </header>
+
+  <section class="card">
+    <h2><span class="dot" id="usbDot"></span> Con il cavo USB</h2>
+    <p class="hint">Collega la penna al computer e apri questa pagina con Chrome o Edge. Le note vanno subito sulla penna, senza internet.</p>
+    <div class="row">
+      <button id="connect">Collega penna</button>
+      <button class="ghost" id="reload" disabled>Aggiorna</button>
+      <span class="status" id="usbStatus">non collegata</span>
+    </div>
+    <textarea id="usbText" placeholder="Scrivi una nota da mettere sulla penna..." maxlength="400" style="margin-top:14px"></textarea>
+    <div class="count" id="usbCount">0 / 400</div>
+    <div class="row"><button id="usbAdd" disabled>Salva sulla penna</button></div>
+    <ul id="usbList"></ul>
+  </section>
+
+  <section class="card">
+    <h2><span class="dot" id="webDot"></span> Via Wi-Fi</h2>
+    <p class="hint">Mandi la nota adesso, da qualsiasi dispositivo. Sulla penna vai in <b>Note → Scarica dal web</b>: la penna si collega e la scarica.</p>
+    <input id="token" placeholder="Codice della penna" autocomplete="off">
+    <textarea id="webText" placeholder="Scrivi una nota da mandare alla penna..." maxlength="400" style="margin-top:10px"></textarea>
+    <div class="count" id="webCount">0 / 400</div>
+    <div class="row">
+      <button id="webSend">Invia alla penna</button>
+      <button class="ghost" id="webClear">Annulla quelle in attesa</button>
+      <span class="status" id="webStatus"></span>
+    </div>
+    <ul id="webList"></ul>
+  </section>
+
+  <footer>Il codice resta solo in questo browser. Il cavo usa Web Serial (Chrome / Edge su computer).</footer>
+</main>
+
+<script>
+const API = "https://sneakypen-ai.fedefas-210.workers.dev/inbox";
+const $ = (id) => document.getElementById(id);
+
+function setStatus(el, msg, kind) { el.textContent = msg; el.className = "status" + (kind ? " " + kind : ""); }
+function counter(ta, out) { const f = () => out.textContent = ta.value.length + " / 400"; ta.addEventListener("input", f); f(); }
+counter($("usbText"), $("usbCount"));
+counter($("webText"), $("webCount"));
+
+// ---------------------------------------------------------------- cavo (Web Serial)
+let port, writer, lines = [], waiters = [];
+
+async function readLoop() {
+  const decoder = new TextDecoderStream();
+  port.readable.pipeTo(decoder.writable).catch(() => {});
+  const reader = decoder.readable.getReader();
+  let buf = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.search(/\r?\n/)) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1).replace(/^\n/, "");
+        lines.push(line);
+        waiters.forEach((w) => w());
+      }
+    }
+  } catch (e) {}
+  disconnected();
+}
+
+// manda un comando e aspetta la riga finale (fine = funzione che riconosce l'ultima riga)
+async function command(cmd, isEnd, timeout = 3000) {
+  lines = [];
+  await writer.write(new TextEncoder().encode(cmd + "\n"));
+  return new Promise((resolve, reject) => {
+    const got = [];
+    const t = setTimeout(() => { waiters = waiters.filter((w) => w !== check); reject(new Error("la penna non risponde")); }, timeout);
+    function check() {
+      while (lines.length) {
+        const l = lines.shift();
+        got.push(l);
+        if (isEnd(l)) { clearTimeout(t); waiters = waiters.filter((w) => w !== check); resolve(got); return; }
+      }
+    }
+    waiters.push(check);
+    check();
+  });
+}
+const isOkErr = (l) => l.startsWith("OK") || l.startsWith("ERR");
+
+async function connect() {
+  if (!("serial" in navigator)) { setStatus($("usbStatus"), "questo browser non supporta Web Serial: usa Chrome o Edge", "err"); return; }
+  try {
+    port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
+    await port.open({ baudRate: 115200 });
+    try { await port.setSignals({ dataTerminalReady: true, requestToSend: false }); } catch (e) {}
+    writer = port.writable.getWriter();
+    readLoop();
+    setStatus($("usbStatus"), "collego...");
+    let hello;
+    for (let i = 0; i < 6 && !hello; i++) {   // se la penna si e' riavviata, riprovo
+      try { hello = (await command("HELLO", (l) => l.startsWith("SNEAKYPEN"), 800)).pop(); } catch (e) {}
+    }
+    if (!hello) throw new Error("la penna non risponde (firmware 0.3 o piu' recente?)");
+    setStatus($("usbStatus"), "collegata · " + hello.replace("SNEAKYPEN", "firmware"), "ok");
+    $("usbDot").classList.add("on");
+    $("usbAdd").disabled = $("reload").disabled = false;
+    $("connect").textContent = "Scollega";
+    await loadPen();
+  } catch (e) {
+    setStatus($("usbStatus"), e.message || String(e), "err");
+    disconnected();
+  }
+}
+
+async function disconnect() {
+  try { writer && writer.releaseLock(); } catch (e) {}
+  try { port && await port.close(); } catch (e) {}
+  disconnected();
+}
+
+function disconnected() {
+  port = null; writer = null;
+  $("usbDot").classList.remove("on");
+  $("usbAdd").disabled = $("reload").disabled = true;
+  $("connect").textContent = "Collega penna";
+  if ($("usbStatus").className.indexOf("err") < 0) setStatus($("usbStatus"), "non collegata");
+}
+
+async function loadPen() {
+  const got = await command("NOTES", (l) => l === "END", 4000);
+  const notes = got.filter((l) => l.startsWith("NOTE ")).map((l) => {
+    const m = l.match(/^NOTE (\d+) (.*)$/); return m ? { i: +m[1], t: m[2] } : null;
+  }).filter(Boolean);
+  const ul = $("usbList"); ul.innerHTML = "";
+  if (!notes.length) { ul.innerHTML = '<div class="empty">Nessuna nota sulla penna.</div>'; return; }
+  for (const n of notes) {
+    const li = document.createElement("li");
+    const t = document.createElement("div"); t.className = "t"; t.textContent = n.t;
+    const edit = document.createElement("button"); edit.className = "ghost"; edit.textContent = "Modifica";
+    const del = document.createElement("button"); del.className = "ghost"; del.textContent = "Elimina";
+    edit.onclick = async () => {
+      if (t.contentEditable !== "true") { t.contentEditable = "true"; t.focus(); edit.textContent = "Salva"; return; }
+      const v = t.textContent.replace(/\s+/g, " ").trim();
+      if (!v) return;
+      await run(() => command("SET " + n.i + " " + v, isOkErr));
+    };
+    del.onclick = () => run(() => command("DEL " + n.i, isOkErr));
+    li.append(t, edit, del); ul.append(li);
+  }
+}
+
+async function run(fn) {
+  try {
+    const r = (await fn()).pop();
+    if (r.startsWith("ERR")) throw new Error(r.slice(4));
+    await loadPen();
+  } catch (e) { setStatus($("usbStatus"), e.message, "err"); }
+}
+
+$("connect").onclick = () => port ? disconnect() : connect();
+$("reload").onclick = () => run(async () => { await loadPen(); return ["OK"]; });
+$("usbAdd").onclick = async () => {
+  const v = $("usbText").value.replace(/\s+/g, " ").trim();
+  if (!v) return;
+  await run(() => command("ADD " + v, isOkErr));
+  $("usbText").value = ""; $("usbText").dispatchEvent(new Event("input"));
+};
+if ("serial" in navigator) navigator.serial.addEventListener("disconnect", () => disconnected());
+
+// ---------------------------------------------------------------- Wi-Fi (passa dal worker)
+$("token").value = localStorage.getItem("sneakypen-token") || "";
+$("token").addEventListener("change", () => { localStorage.setItem("sneakypen-token", $("token").value.trim()); loadInbox(); });
+
+async function api(method, body, query = "") {
+  const r = await fetch(API + query, { method, body, headers: { "X-Pen-Token": $("token").value.trim(), "Content-Type": "text/plain; charset=utf-8" } });
+  const t = await r.text();
+  if (!r.ok) throw new Error(r.status === 401 ? "codice sbagliato" : t);
+  return t;
+}
+
+async function loadInbox() {
+  const ul = $("webList"); ul.innerHTML = "";
+  if (!$("token").value.trim()) { $("webDot").classList.remove("on"); return; }
+  try {
+    const t = await api("GET", null, "?peek=1");
+    $("webDot").classList.add("on");
+    const list = t ? t.split("\n") : [];
+    if (!list.length) { ul.innerHTML = '<div class="empty">Nessuna nota in attesa: la penna le ha gia\' scaricate.</div>'; return; }
+    ul.innerHTML = '<div class="empty">In attesa di essere scaricate dalla penna:</div>';
+    for (const n of list) { const li = document.createElement("li"); li.innerHTML = '<div class="t"></div>'; li.firstChild.textContent = n; ul.append(li); }
+  } catch (e) { $("webDot").classList.remove("on"); setStatus($("webStatus"), e.message, "err"); }
+}
+
+$("webSend").onclick = async () => {
+  const v = $("webText").value.trim();
+  if (!v) return;
+  if (!$("token").value.trim()) { setStatus($("webStatus"), "scrivi prima il codice della penna", "err"); return; }
+  localStorage.setItem("sneakypen-token", $("token").value.trim());
+  try {
+    await api("POST", v);
+    setStatus($("webStatus"), "inviata: scaricala dalla penna", "ok");
+    $("webText").value = ""; $("webText").dispatchEvent(new Event("input"));
+    loadInbox();
+  } catch (e) { setStatus($("webStatus"), e.message, "err"); }
+};
+$("webClear").onclick = async () => {
+  try { await api("DELETE"); setStatus($("webStatus"), "note in attesa annullate", "ok"); loadInbox(); }
+  catch (e) { setStatus($("webStatus"), e.message, "err"); }
+};
+loadInbox();
+</script>
+</body>
+</html>
