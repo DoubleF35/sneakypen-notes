@@ -17,6 +17,7 @@ ESP32-S3FH4R2: 4 MB di flash QIO e 2 MB di PSRAM quad nel chip, quarzo da 40 MHz
 | Camera SIOD / SIOC (SCCB) | 40 / 39 | pull-up 4,7k su CAM_3V3, usare la porta I2C 1 |
 | Camera PWDN / RESET | -1 / -1 | fissi (GND / CAM_3V3 con 10k) |
 | Camera CAM_EN_N | 21 | LOW = camera accesa, spenta di default (pull-up 100k) |
+| Connettore camera J3 | - | Hirose FH12-24S-0.5SH (contatti in basso, verso la scheda), sul lato inferiore. Pin 1 verso il centro della scheda (display), pin 24 verso il tasto. Con il modulo arrivato il 10/12 i pin sembrano arrivare rovesciati: vedi "Problema 3" in `docs/HANDOFF.md` |
 | I2C SDA / SCL | 5 / 6 | OLED 0x3C + IMU 0x6A, pull-up 4,7k |
 | IMU INT1 | 4 | INT2 non collegato |
 | Tasto | 1 | premuto = LOW, pull-up esterno 100k, va bene per ext0 wake |
@@ -45,6 +46,7 @@ ESP32-S3FH4R2: 4 MB di flash QIO e 2 MB di PSRAM quad nel chip, quarzo da 40 MHz
 
 - Walsin RFANT3216120A5T (il Johanson 2450AT18A100E è esaurito). Da solo risuona a ~2,9 GHz.
 - **R16 va montata come induttanza da 6,8 nH 0402 (Murata LQG15HS6N8J02D, LCSC C77110) al posto dello 0 Ω.** Il valore va affinato con un VNA o confrontando l'RSSI. C19 fa parte della rete di accordo.
+- Da verificare: nel foglio di JLCPCB "COMPONENTI ASSEMBLATI" (cartella della versione da 71 mm) R16 risulta abbinata alla LQG15HS6N8J02D (6,8 nH, C77110), non a uno 0 Ω. Controllare cosa è montato davvero.
 - Sulla scheda attuale R16 è uno 0 Ω e C19 non è montato. Il risultato (03/12) è che la penna trasmette pulito solo fino a ~7 dBm: da 8,5 dBm in su né il router né il PC decodificano le sue trame. Per questo il firmware limita la potenza a 5 dBm (`WIFI_TX_QDBM`). Misure e prove sono in `HANDOFF.md`, "Problema 1".
 - Nelle BOM di produzione AE1 è ancora indicato come Johanson 2450AT18A100: controllare quale antenna è davvero montata.
 - Il quarzo Y1 è a ~6 mm da R16/C19 e a ~7 mm dall'antenna.

@@ -16,6 +16,9 @@
 #include <algorithm>
 #include "esp_sleep.h"
 #include "esp_camera.h"
+#include "driver/gpio.h"
+#include "soc/gpio_periph.h"    // GPIO_PIN_MUX_REG: per rileggere XCLK nella diagnosi della camera
+#include "soc/io_mux_reg.h"
 #include "esp_wifi.h"
 #include "esp_private/wifi.h"   // esp_wifi_internal_set_log_level: log del driver Wi-Fi (solo diagnosi)
 #include "esp_phy_init.h"
@@ -920,14 +923,17 @@ void camOff() {
   pinMode(CAM_PIN_EN_N, INPUT);   // pull-up 100k: MOSFET spento
 }
 
-bool camStart(pixformat_t fmt, framesize_t size, int quality, int fbCount) {
+esp_err_t camLastErr = ESP_OK;   // errore dell'ultimo esp_camera_init (per la diagnosi)
+
+// siod/sioc diversi servono solo alla diagnosi (CAM): init con il bus SCCB su altri pin
+bool camStart(pixformat_t fmt, framesize_t size, int quality, int fbCount, int siod = CAM_PIN_SIOD, int sioc = CAM_PIN_SIOC) {
   camOff();
   pinMode(CAM_PIN_EN_N, OUTPUT);
   digitalWrite(CAM_PIN_EN_N, CAM_POWER_ON);
   delay(CAM_POWERUP_MS);
   camera_config_t c = {};
   c.pin_pwdn = CAM_PIN_PWDN;   c.pin_reset = CAM_PIN_RESET; c.pin_xclk = CAM_PIN_XCLK;
-  c.pin_sccb_sda = CAM_PIN_SIOD; c.pin_sccb_scl = CAM_PIN_SIOC;
+  c.pin_sccb_sda = siod; c.pin_sccb_scl = sioc;
   c.pin_d7 = CAM_PIN_D7; c.pin_d6 = CAM_PIN_D6; c.pin_d5 = CAM_PIN_D5; c.pin_d4 = CAM_PIN_D4;
   c.pin_d3 = CAM_PIN_D3; c.pin_d2 = CAM_PIN_D2; c.pin_d1 = CAM_PIN_D1; c.pin_d0 = CAM_PIN_D0;
   c.pin_vsync = CAM_PIN_VSYNC; c.pin_href = CAM_PIN_HREF; c.pin_pclk = CAM_PIN_PCLK;
@@ -942,6 +948,7 @@ bool camStart(pixformat_t fmt, framesize_t size, int quality, int fbCount) {
   c.grab_mode = fbCount > 1 ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
   c.sccb_i2c_port = 1;          // la porta 0 e' quella di display e IMU
   esp_err_t e = esp_camera_init(&c);
+  camLastErr = e;
   if (e != ESP_OK) {
     Serial.printf("camera: init fallito 0x%x\n", e);
     camOff();
@@ -1996,6 +2003,64 @@ static void camActivity() {
   Serial.println();
 }
 
+// "CAM pin": il flat tocca? Ogni pin della camera si legge col pull-up e col pull-down interni (~45k).
+// "-" = segue il pull, cioe' nessuno lo tiene (pin scollegato o in alta impedenza); "0"/"1" = qualcosa lo
+// tiene basso/alto. A camera spenta un pin collegato al sensore di solito da "0", perche' il pull-up si
+// scarica nei diodi di protezione del sensore spento. Il confronto che conta e' con il flat tolto:
+// se le righe sono uguali, il flat non tocca. Pin in ordine di connettore J3 (vedi docs/hardware.md).
+static const int CAMJ_PIN[] = {3, 5, 7, 9, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22};
+static const int CAMJ_GPIO[] = {CAM_PIN_SIOD, CAM_PIN_SIOC, CAM_PIN_VSYNC, CAM_PIN_HREF, CAM_PIN_D7, CAM_PIN_XCLK, CAM_PIN_D6,
+                                CAM_PIN_D5, CAM_PIN_PCLK, CAM_PIN_D4, CAM_PIN_D0, CAM_PIN_D3, CAM_PIN_D1, CAM_PIN_D2};
+static const char* CAMJ_NAME[] = {"SIOD", "SIOC", "VSYN", "HREF", "Y9", "XCLK", "Y8", "Y7", "PCLK", "Y6", "Y2", "Y5", "Y3", "Y4"};
+static const int CAMJ_N = sizeof(CAMJ_PIN) / sizeof(CAMJ_PIN[0]);
+
+static void camPinsRow(const char* label, bool xclkOn) {
+  Serial.printf("  %-22s", label);
+  for (int i = 0; i < CAMJ_N; i++) {
+    int g = CAMJ_GPIO[i];
+    if (xclkOn && g == CAM_PIN_XCLK) { Serial.print("  clk"); continue; }
+    pinMode(g, INPUT_PULLUP);   delayMicroseconds(500); int up = digitalRead(g);
+    pinMode(g, INPUT_PULLDOWN); delayMicroseconds(500); int dn = digitalRead(g);
+    pinMode(g, INPUT);
+    Serial.printf(" %4c", (up && !dn) ? '-' : (up && dn) ? '1' : (!up && !dn) ? '0' : 'x');
+  }
+  Serial.println();
+}
+
+void camPins() {
+  Serial.printf("  %-22s", "pin J3");
+  for (int i = 0; i < CAMJ_N; i++) Serial.printf(" %4d", CAMJ_PIN[i]);
+  Serial.printf("\n  %-22s", "segnale");
+  for (int i = 0; i < CAMJ_N; i++) Serial.printf(" %4s", CAMJ_NAME[i]);
+  Serial.println();
+  camOff();
+  delay(500);                                   // CAM_3V3 si scarica
+  camPinsRow("camera spenta", false);
+  pinMode(CAM_PIN_EN_N, OUTPUT);
+  digitalWrite(CAM_PIN_EN_N, CAM_POWER_ON);
+  delay(CAM_POWERUP_MS + 100);
+  camPinsRow("accesa, senza XCLK", false);
+  // tensioni vere sui pin con ADC (GPIO 10-18): prima scaricati col pull-down, poi caricati col pull-up.
+  // Un pin scollegato da' ~0 e poi ~3100; uno tenuto da qualcosa da' due valori vicini.
+  Serial.print("  mV (dopo pull-down/up):");
+  for (int i = 0; i < CAMJ_N; i++) {
+    int g = CAMJ_GPIO[i];
+    if (g < 10 || g > 18) continue;
+    pinMode(g, INPUT_PULLDOWN); delayMicroseconds(500); int a = analogReadMilliVolts(g);
+    pinMode(g, INPUT_PULLUP);   delayMicroseconds(500); int b = analogReadMilliVolts(g);
+    pinMode(g, INPUT);
+    Serial.printf(" %s %d/%d", CAMJ_NAME[i], a, b);
+  }
+  Serial.println();
+  bool clk = ledcAttach(CAM_PIN_XCLK, CAM_XCLK_HZ, 1);
+  if (clk) ledcWrite(CAM_PIN_XCLK, 1);
+  delay(100);
+  camPinsRow(clk ? "accesa, con XCLK" : "accesa, XCLK NON partito", clk);
+  if (clk) ledcDetach(CAM_PIN_XCLK);
+  camOff();
+  Serial.println("  (- = nessuno tiene il pin, 0/1 = tenuto basso/alto; confrontare con il flat tolto)");
+}
+
 void camProbe(uint32_t xclkHz, int powerupMs) {
   camOff();
   delay(200);
@@ -2006,14 +2071,23 @@ void camProbe(uint32_t xclkHz, int powerupMs) {
   camLines("camera accesa");
   bool clk = ledcAttach(CAM_PIN_XCLK, xclkHz, 1);   // senza XCLK molti sensori non rispondono
   if (clk) ledcWrite(CAM_PIN_XCLK, 1);
-  Serial.printf("  XCLK %.1f MHz dopo %d ms di accensione\n", xclkHz / 1e6, powerupMs);
-  delay(50);
-  camLines(clk ? "con XCLK" : "XCLK NON partito");
-  camActivity();
+  uint32_t tx = millis();
   bool bus = Wire1.begin(CAM_PIN_SIOD, CAM_PIN_SIOC, 100000);
-  Serial.printf("  Wire1 %s; 0x21/0x30/0x3c ->", bus ? "ok" : "NON partito");
-  for (uint8_t a : {0x21, 0x30, 0x3c}) { Wire1.beginTransmission(a); Serial.printf(" %d", Wire1.endTransmission(true)); }
-  Serial.println("  (0 = risponde, 2 = nessuno, 4/5 = bus bloccato)");
+  // come il driver: si cerca il sensore ~10 ms dopo XCLK, poi ancora dopo, per vedere se risponde e poi sparisce
+  for (int when : {10, 100, 300}) {
+    while (millis() - tx < (uint32_t)when) delay(1);
+    Serial.printf("  %3d ms dopo XCLK: 0x21/0x30/0x3c ->", when);
+    for (uint8_t a : {0x21, 0x30, 0x3c}) { Wire1.beginTransmission(a); Serial.printf(" %d", Wire1.endTransmission(true)); }
+    Serial.println();
+  }
+  Serial.printf("  (0 = risponde, 2 = nessuno, 4/5 = bus bloccato); Wire1 %s\n", bus ? "ok" : "NON partito");
+  // XCLK c'e' davvero sul pin? Si abilita l'ingresso del pad (l'uscita resta al ledc) e lo si legge
+  PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[CAM_PIN_XCLK]);
+  int xch = 0, xl = gpio_get_level((gpio_num_t)CAM_PIN_XCLK);
+  for (int i = 0; i < 2000; i++) { int v = gpio_get_level((gpio_num_t)CAM_PIN_XCLK); if (v != xl) { xch++; xl = v; } }
+  Serial.printf("  XCLK %.1f MHz (ledc %s) dopo %d ms di accensione: %d cambi su 2000 letture del pin\n",
+                xclkHz / 1e6, clk ? "ok" : "NON partito", powerupMs, xch);
+  camActivity();
   Serial.printf("SCCB: rispondono:");
   std::vector<uint8_t> found;
   for (uint8_t a = 0x08; a < 0x78; a++) {
@@ -2112,6 +2186,7 @@ void serialLine(String l) {
     return;
   }
   if (l == "CAM off") { camOff(); Serial.println("camera spenta"); return; }
+  if (l == "CAM pin") { camPins(); Serial.println("END"); return; }   // il flat tocca? livelli di tutti i pin
   if (l == "CAM" || l.startsWith("CAM ")) {   // la camera risponde? Se no, diagnosi del bus SCCB
     // opzioni solo per la diagnosi: CAM xclk=10 (MHz) t=500 (ms di attesa dopo l'accensione)
     uint32_t xclk = CAM_XCLK_HZ;
@@ -2124,7 +2199,15 @@ void serialLine(String l) {
     sensor_t* s = ok ? esp_camera_sensor_get() : nullptr;
     Serial.printf("camera %s, PID 0x%02x\n", ok ? "ok" : "NON trovata", s ? s->id.PID : 0);
     camOff();
-    if (!ok) camProbe(xclk, tOn);
+    if (!ok) {
+      // controllo: lo stesso init col bus SCCB su due pin scollegati (41/42). 0x105 = nessuno risponde;
+      // se esce 0x106 anche qui, lo 0x106 sui pin veri non vuol dire che li' risponde qualcuno
+      esp_err_t eReal = camLastErr;
+      camStart(PIXFORMAT_JPEG, FRAMESIZE_SVGA, 12, 1, 41, 42);
+      camOff();
+      Serial.printf("controllo: init con SCCB su 40/39 -> 0x%x, su 41/42 scollegati -> 0x%x\n", eReal, camLastErr);
+      camProbe(xclk, tOn);
+    }
     Serial.println("END");
     return;
   }

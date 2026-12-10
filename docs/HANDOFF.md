@@ -93,7 +93,8 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
 | `CAM [xclk=10] [t=500]` | accende la camera, stampa `camera ok, PID 0x26` e la rispegne. Se non la trova fa la diagnosi: livelli di SIOD/SIOC a camera spenta e accesa, attività di VSYNC/HREF/PCLK/D7, scansione del bus SCCB e registri di identificazione di chi risponde. `xclk` (MHz) e `t` (ms dopo l'accensione) valgono solo per la diagnosi. Finisce con `END` |
-| `CAM on` / `CAM off` | tiene la camera accesa con XCLK, per misurare col tester CAM_3V3, 2,8 V (U6) e 1,2 V (U7); `CAM off` la spegne |
+| `CAM on` / `CAM off` | tiene la camera accesa con XCLK, per misurare col tester CAM_3V3, 2,8 V (U6) e 1,2 V (U7); `CAM off` la spegne. Finché il "Problema 3" non è risolto, solo col flat tolto |
+| `CAM pin` | il flat tocca? Legge ogni pin della camera col pull-up e col pull-down, a camera spenta e accesa: `-` = nessuno tiene il pin, `0`/`1` = tenuto basso/alto. Va confrontato con il flat tolto. Finisce con `END` |
 | `SNAP` | scatta in UXGA e stampa `JPEG <byte>`, il JPEG in base64 a righe, `END` |
 | `FOTO [domanda]` | come Foto e domanda ma senza mirino e tastiera: scatta, si connette, manda la foto al worker e stampa byte, tempi, codice HTTP e la risposta di Gemini, poi `END`. Senza domanda Gemini spiega quello che vede |
 | `NET` oppure `NET p=7 n=5` | prova completa come la usa la penna: si connette alle reti salvate (potenza di `config.h`, oppure `p=` in dBm solo per la prova) e fa GET HTTPS al worker su `/inbox?peek=1`, che non svuota le note. Stampa tempi, RSSI, codice HTTP e byte, mai il contenuto. Finisce con `RIASSUNTO NET: Wi-Fi x/n, HTTPS 200 x/n` e `END` |
@@ -177,21 +178,42 @@ A 5 dBm la portata è ridotta: lontano dal router la penna può vedere la rete m
 
 ### 3. Camera: il sensore non risponde (10/12)
 
-Con la camera collegata e la v0.4.1, `CAM` dà sempre lo stesso risultato:
+**Per ora non accendere la camera con il modulo arrivato il 10/12 inserito.** Quindi niente `CAM`, `CAM on`, `CAM pin`, `SNAP`, `FOTO` né "Foto e domanda" finché non è tolto dal connettore. Se l'ipotesi qui sotto è giusta, il modulo riceve le alimentazioni sui pin sbagliati.
 
-- il driver dice "Detected camera not supported" (errore 0x106). È fuorviante: sul bus non risponde nessuno;
-- a camera spenta SIOD e SIOC sono a 0, a camera accesa salgono a 1. Quindi Q3 accende CAM_3V3 e i pull-up da 4,7k ci sono;
-- sul bus SCCB nessun indirizzo risponde (0x21, 0x30 e 0x3c danno NACK, la scansione completa non trova niente);
-- VSYNC, HREF, PCLK e D7 non cambiano mai in 300 ms: il sensore non sta funzionando;
-- non cambia niente con XCLK a 8, 10 o 20 MHz e con 50, 500 o 1000 ms di attesa dopo l'accensione.
+**Cosa si è visto** (v0.4.1, camera collegata):
 
-Non è il software: il sensore non è alimentato o non è collegato. Da controllare, in quest'ordine:
+- **`CAM`:** sul bus SCCB non risponde nessuno. 0x21, 0x30, 0x3c e la scansione completa danno NACK a 10, 100 e 300 ms dopo XCLK. VSYNC, HREF, PCLK e D7 non si muovono. Non cambia niente con XCLK a 8, 10 o 20 MHz, né con 50-1000 ms di attesa dopo l'accensione.
+- **Errore 0x106 del driver:** "Detected camera not supported" non vuol dire che qualcuno risponde. Esce uguale anche con il bus spostato su due pin scollegati (41/42).
+- **Lato scheda è tutto a posto:**
+  - SIOD/SIOC salgono a 1 a camera accesa, quindi Q3 e i pull-up funzionano;
+  - XCLK c'è davvero sul pin (1995 cambi su 2000 letture);
+  - i pin del firmware sono quelli dello schema;
+  - U6, U7, Q3, R18, R19 e J3 risultano montati da JLCPCB.
+- **`CAM pin`:** il flat tocca, perché a camera spenta diversi pin sono tenuti bassi, cosa che un pin scollegato non fa. Ma a camera accesa due soli pin di J3 restano fermi a tensioni che un'uscita a 3,3 V non dà: J3.14 (Y8) a ~1,8 V e J3.21 (Y3) a ~0,7 V.
 
-1. Il flat: infilato fino in fondo, levetta del connettore chiusa, contatti dal lato giusto. Se è girato, i segnali finiscono sui pin sbagliati.
-2. Il modulo: che sensore è (sigla sul modulo) e se il suo connettore a 24 pin ha la stessa piedinatura del connettore della scheda.
-3. Le tensioni, con `CAM on`: CAM_3V3, 2,8 V all'uscita di U6 e 1,2 V all'uscita di U7. Poi `CAM off`.
+**Ipotesi principale:** il flat arriva con i pin in ordine rovesciato, cioè il pin n del modulo va sul pin 25-n di J3.
 
-Dopo ogni prova: `CAM` (deve dire `camera ok, PID 0x26`), poi `SNAP`, poi `FOTO`.
+- **Cosa spiega:** i pin 14 e 21 di J3 finirebbero proprio su DOVDD e AVDD del modulo, le due tensioni ferme che si vedono.
+- **Cosa comporta:** la massa del modulo finirebbe sui 1,2 V e l'alimentazione del suo core (DVDD) a massa.
+- **Perché non è un errore di inserimento:** J3 (Hirose FH12-24S-0.5SH) secondo DigiKey ha i contatti in basso, verso la scheda, e il flat entra in un solo verso. Il problema è il lato dei contatti del flat, che non va d'accordo con questo connettore.
+- **Dove sta il pin 1:** il pin 1 di J3 è verso il centro della scheda (display), il 24 verso il tasto.
+
+**Il modulo potrebbe essere stato stressato:** è stato acceso così una decina di volte per pochi decimi di secondo, e una volta per 4 s.
+
+**Prova di controllo (da fare):** togliere il flat e lanciare `CAM pin` due volte.
+
+- **Se i due pin fermi spariscono** e tutti i pin seguono i pull (`-`), la scheda è pulita e l'ipotesi regge.
+- **Se restano,** il problema è su J3 o sulla scheda e l'ipotesi cade.
+- **Regolatori:** col flat tolto si misurano in sicurezza, con `CAM on`, 2,8 V (U6) e 1,2 V (U7). Poi `CAM off`.
+- **Valori in mV:** la colonna in mV di `CAM pin` non è ancora tarata, perché nessun pin ha dato i ~0/~3100 attesi da un pin scollegato. Conta solo se un pin è tenuto o no.
+
+**Rimedi possibili:** da scegliere dopo la prova di controllo e dopo aver identificato il modulo (sigla, foto, su quale faccia ha i contatti dorati).
+
+- **Modulo con il flat rovesciato:** un modulo OV2640 con i contatti del flat sull'altra faccia. Se risponde `camera ok, PID 0x26`, è anche la conferma vera.
+- **Connettore con contatti in alto:** sostituire J3 con l'FH12A-24S-0.5SH, dopo aver controllato che l'impronta sia la stessa.
+- **Prossima revisione del PCB:** invertire l'ordine dei pin di J3, oppure usare il connettore con i contatti in alto.
+
+Niente modifiche a J3 o allo schema finché un modulo col flat rovesciato non dà `PID 0x26`.
 
 ### 4. Da fare
 
