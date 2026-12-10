@@ -1,4 +1,4 @@
-// SneakyPen firmware v0.4 (camera: foto + domanda a Gemini)
+// SneakyPen firmware v0.4.1 (camera: foto + domanda a Gemini; Wi-Fi a 5 dBm)
 // Menu a carosello con icone, tastiera mossa con l'IMU, Wi-Fi, note salvate sulla penna,
 // domande a Gemini. Grafica con U8g2 (animazione degli occhi e logo come nella versione "passo 1").
 // Un solo tasto: pressione breve = scegli, pressione lunga = indietro.
@@ -16,6 +16,11 @@
 #include <algorithm>
 #include "esp_sleep.h"
 #include "esp_camera.h"
+#include "esp_wifi.h"
+#include "esp_private/wifi.h"   // esp_wifi_internal_set_log_level: log del driver Wi-Fi (solo diagnosi)
+#include "esp_phy_init.h"
+#include "esp_timer.h"
+#include "esp_log.h"
 #include "config.h"
 #include "sneakypen_pins.h"
 
@@ -174,7 +179,7 @@ bool imuRead(float gv[3]) {
   return true;
 }
 
-struct AxisNav { bool active = false; uint32_t since = 0; };
+struct AxisNav { bool active = false, repeating = false; uint32_t since = 0, last = 0, farSince = 0; };
 AxisNav nvX, nvY;
 
 void navReset() {
@@ -182,25 +187,37 @@ void navReset() {
   nvX = AxisNav(); nvY = AxisNav();
 }
 
-// un'inclinazione = un passo. Per il passo dopo bisogna tornare dritti.
-static int navAxis(float d, AxisNav& n) {
+// Un'inclinazione = un passo (+-1). Per il passo dopo bisogna tornare dritti.
+// Con repeat = true (tastiera), finche' l'inclinazione resta forte (oltre NAV_FAR) il passo si ripete
+// ogni NAV_REPEAT_MS; n.repeating dice se l'ultimo passo e' una ripetizione. Tornando dritti si ferma.
+static int navAxis(float d, AxisNav& n, bool repeat = false) {
   float a = fabsf(d);
   uint32_t now = millis();
+  int dir = d > 0 ? 1 : -1;
   if (n.active) {
-    if (a < NAV_DEAD * 0.5f) n.active = false;
-    return 0;
+    if (a < NAV_DEAD * 0.5f) { n.active = n.repeating = false; n.farSince = 0; return 0; }
+    if (!repeat || a < NAV_FAR) { n.farSince = 0; return 0; }
+    if (!n.farSince) { n.farSince = now; return 0; }
+    if (now - n.farSince < NAV_HOLD_MS || now - n.last < NAV_REPEAT_MS) return 0;
+    n.last = now;
+    n.repeating = true;
+    activity();
+    return dir;
   }
   if (a < NAV_DEAD) { n.since = 0; return 0; }
   if (!n.since) { n.since = now; return 0; }
   if (now - n.since < NAV_HOLD_MS) return 0;
   n.since = 0;
   n.active = true;
+  n.repeating = false;
+  n.last = now;
   activity();
-  return d > 0 ? 1 : -1;
+  return dir;
 }
 float tiltX() { return sgX * (acc[axX] - refAcc[axX]); }
 float tiltY() { return sgY * (acc[axY] - refAcc[axY]); }
 int navX() { return navAxis(tiltX(), nvX); }   // +1 = destra
+int navXRep() { return navAxis(tiltX(), nvX, true); }   // come navX, ma tenendo forte il passo si ripete
 int navY() { return navAxis(tiltY(), nvY); }   // +1 = giu'
 int navAny() { int d = navX(); return d ? d : navY(); }
 
@@ -373,9 +390,13 @@ void tick() {
   imuUpdate();
   if (millis() - tBat > 5000) {
     readPower();
+#if AUTO_SLEEP
     if (!usb && vbat > 2.5f && vbat * 1000 < VBAT_LOW_MV) goSleep("Batteria scarica");
+#endif
   }
+#if AUTO_SLEEP
   if (millis() - lastActivity > SLEEP_AFTER_MS) goSleep();
+#endif
   serialCmd();
 }
 
@@ -409,17 +430,23 @@ void msg(const String& title, const String& l1, const String& l2 = "", const Str
   }
 }
 
-// lista verticale con barra di selezione animata: indice scelto o -1 (indietro)
-int listSelect(const String& title, const std::vector<String>& items, int sel = 0) {
+uint32_t notesVer = 0;   // cresce a ogni modifica delle note dal cavo: la lista aperta sulla penna si ridisegna
+int listSel = 0;         // voce su cui era listSelect quando e' uscita con -2
+
+// lista verticale con barra di selezione animata: indice scelto, -1 (indietro) oppure -2 se *watch
+// cambia mentre la lista e' aperta (chi chiama ricarica le voci e riapre la lista da listSel)
+int listSelect(const String& title, const std::vector<String>& items, int sel = 0, const uint32_t* watch = nullptr) {
   int n = items.size();
   if (n == 0) return -1;
   if (sel < 0 || sel >= n) sel = 0;
   int top = sel > 0 ? sel - 1 : 0;
   float barY = 10 + (sel - top) * 11;
   uint32_t last = millis();
+  uint32_t w0 = watch ? *watch : 0;
   navReset();
   for (;;) {
     tick();
+    if (watch && *watch != w0) { listSel = sel; return -2; }
     int d = navAny();
     if (d) sel = (sel + d + n) % n;
     Ev e = btnPoll();
@@ -563,12 +590,20 @@ void drawKey(int col, int row, const char* k, int page) {
 bool keyboardInput(const String& title, String& txt, size_t maxLen) {
   int kx = 0, ky = 0, page = 0;
   float cx = 0, cy = 0;
+  bool snapX = false;   // il cursore ha fatto il giro della riga: salta invece di scivolare
   uint32_t last = millis(), tType = 0;
   navReset();
   for (;;) {
     tick();
-    int dx = navX(), dy = navY();
-    if (dx) kx = (kx + dx + KC) % KC;
+    int dx = navXRep(), dy = navY();
+    if (dx) {
+      int nk = kx + dx;
+      if (nk < 0 || nk >= KC) {
+        if (nvX.repeating) nk = kx;   // passo ripetuto: si ferma in fondo alla riga
+        else snapX = true;            // passo singolo: fa il giro e ricomincia dall'altra parte
+      }
+      kx = (nk + KC) % KC;
+    }
     if (dy) ky = (ky + dy + KR) % KR;
     const char* const* tbl = page == 0 ? KB_LO : page == 1 ? KB_UP : KB_SY;
     Ev e = btnPoll();
@@ -588,8 +623,8 @@ bool keyboardInput(const String& title, String& txt, size_t maxLen) {
     }
     if (frameDue()) {
       uint32_t now = millis();
-      // il cursore scivola da un tasto all'altro (salto diretto se fa il giro)
-      if (fabsf(kx * 8 - cx) > 40) cx = kx * 8;
+      // il cursore scivola da un tasto all'altro; se fa il giro della riga salta diretto
+      if (snapX) { cx = kx * 8; snapX = false; }
       if (fabsf(ky * 8 - cy) > 12) cy = ky * 8;
       cx = approach(cx, kx * 8, now - last, 35);
       cy = approach(cy, ky * 8, now - last, 35);
@@ -655,16 +690,45 @@ void rememberNet(const String& ssid, const String& pass) {
 }
 
 volatile int lastDiscReason = 0;
-int wifiTxQdbm = 0;   // 0 = potenza di default, altrimenti quarti di dBm (es. 34 = 8,5 dBm)
+int wifiFailReason = 0;          // motivo dell'ultimo wifiTry fallito (lastDiscReason poi diventa 3, la nostra disconnessione)
+int wifiTxQdbm = WIFI_TX_QDBM;   // quarti di dBm (es. 20 = 5 dBm); 0 = massima (80 = 20 dBm)
+
+// registro degli eventi Wi-Fi (lo legge la diagnosi da seriale)
+struct WEv { uint32_t ms; uint16_t id; uint8_t reason; int8_t rssi; };
+WEv wev[48];
+volatile int wevN = 0;
 void onWifiEvent(arduino_event_id_t e, arduino_event_info_t info) {
-  if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) lastDiscReason = info.wifi_sta_disconnected.reason;
+  uint8_t r = 0; int8_t rs = 0;
+  if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    r = info.wifi_sta_disconnected.reason; rs = info.wifi_sta_disconnected.rssi;
+    lastDiscReason = r;
+  }
+  int n = wevN;
+  if (n < 48) { wev[n].ms = millis(); wev[n].id = e; wev[n].reason = r; wev[n].rssi = rs; wevN = n + 1; }
 }
-void wifiPower() { if (wifiTxQdbm) WiFi.setTxPower((wifi_power_t)wifiTxQdbm); }
+
+// Accende lo STA e aspetta che sia partito davvero (evento STA_START). Prima di allora
+// WiFi.setTxPower() fallisce in silenzio ("Neither AP or STA has been started") e la
+// potenza resta quella massima: era il motivo per cui "WIFI 8.5" non cambiava niente.
+bool wifiStaOn() {
+  WiFi.mode(WIFI_STA);
+  uint32_t t0 = millis();
+  while (!WiFi.STA.started() && millis() - t0 < 1500) delay(5);
+  return WiFi.STA.started();
+}
+// Potenza TX (va chiamata con lo STA gia' partito). Restituisce quella letta dal driver, in quarti di dBm.
+// Va impostata sempre: il driver ricorda l'ultimo valore anche a Wi-Fi spento (per esempio dopo una diagnosi).
+int wifiPower() {
+  esp_wifi_set_max_tx_power((int8_t)(wifiTxQdbm ? wifiTxQdbm : 80));
+  int8_t p = 0;
+  esp_wifi_get_max_tx_power(&p);
+  return p;
+}
 
 bool wifiTry(const String& ssid, const String& pass, uint32_t timeout = 12000) {
   busyStart("Wi-Fi", ssid);
-  WiFi.mode(WIFI_STA);
-  wifiPower();
+  wifiStaOn();
+  int pw = wifiPower();
   lastDiscReason = 0;
   WiFi.begin(ssid.c_str(), pass.length() ? pass.c_str() : nullptr);
   uint32_t t0 = millis();
@@ -676,8 +740,10 @@ bool wifiTry(const String& ssid, const String& pass, uint32_t timeout = 12000) {
   busyStop();
   activity();
   bool ok = WiFi.status() == WL_CONNECTED;
-  Serial.printf("Wi-Fi %s: %s (stato %d, motivo %d, RSSI %d)\n", ssid.c_str(), ok ? WiFi.localIP().toString().c_str() : "non connesso",
-                (int)WiFi.status(), lastDiscReason, (int)WiFi.RSSI());
+  Serial.printf("Wi-Fi %s: %s (stato %d, motivo %d, RSSI %d, potenza %d qdBm, %lu ms)\n", ssid.c_str(),
+                ok ? WiFi.localIP().toString().c_str() : "non connesso", (int)WiFi.status(), lastDiscReason, (int)WiFi.RSSI(), pw,
+                millis() - t0);
+  wifiFailReason = ok ? 0 : lastDiscReason;
   if (!ok) WiFi.disconnect(true, false);
   return ok;
 }
@@ -685,7 +751,7 @@ bool wifiTry(const String& ssid, const String& pass, uint32_t timeout = 12000) {
 struct Seen { String ssid; int rssi; bool open; };
 std::vector<Seen> scanNets() {
   busyStart("Cerco reti", "Wi-Fi");
-  WiFi.mode(WIFI_STA);
+  wifiStaOn();
   wifiPower();
   WiFi.disconnect();
   int n = WiFi.scanNetworks();
@@ -725,6 +791,16 @@ bool wifiAdd() {
   }
 }
 
+// prova le reti salvate senza chiedere niente (con piu' reti, prima le piu' forti)
+bool wifiSaved(const std::vector<Net>& nets) {
+  if (nets.size() == 1) return wifiTry(nets[0].ssid, nets[0].pass);
+  auto seen = scanNets();
+  for (auto& s : seen)
+    for (auto& n : nets)
+      if (n.ssid == s.ssid && wifiTry(n.ssid, n.pass)) return true;
+  return false;
+}
+
 bool ensureWifi() {
   if (WiFi.status() == WL_CONNECTED) return true;
   auto nets = loadNets();
@@ -732,14 +808,7 @@ bool ensureWifi() {
     msg("Wi-Fi", "Nessuna rete salvata:", "scegline una adesso", "tasto per continuare");
     return wifiAdd();
   }
-  if (nets.size() == 1) {
-    if (wifiTry(nets[0].ssid, nets[0].pass)) return true;
-  } else {
-    auto seen = scanNets();
-    for (auto& s : seen)
-      for (auto& n : nets)
-        if (n.ssid == s.ssid && wifiTry(n.ssid, n.pass)) return true;
-  }
+  if (wifiSaved(nets)) return true;
   wifiOff();
   if (confirm("Wi-Fi: un'altra rete?")) return wifiAdd();
   return false;
@@ -786,6 +855,24 @@ int postAsk(const String& q, String& out) {
   else out = HTTPClient::errorToString(code);
   http.end();
   Serial.printf("ask -> %d (%u byte)\n", code, out.length());
+  return code;
+}
+
+// GET al worker col token della penna; path prende il posto di "/ask" (es. "/inbox")
+int workerGet(const char* path, String& body) {
+  WiFiClientSecure cli;
+  cli.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(10000);
+  http.setTimeout(20000);
+  String url = String(WORKER_URL);
+  url.replace("/ask", path);
+  if (!http.begin(cli, url)) { body = "URL non valido"; return -1; }
+  http.addHeader("X-Pen-Token", PEN_TOKEN);
+  int code = http.GET();
+  if (code > 0) body = http.getString();
+  else body = HTTPClient::errorToString(code);
+  http.end();
   return code;
 }
 
@@ -1055,24 +1142,14 @@ String draftNote;
 int fetchInbox(std::vector<String>& notes) {
   if (!ensureWifi()) { wifiOff(); msg("Note", "Senza Wi-Fi non", "posso scaricare", "tasto per uscire"); return -1; }
   busyStart("Scarico", "le note dal web");
-  WiFiClientSecure cli;
-  cli.setInsecure();
-  HTTPClient http;
-  http.setConnectTimeout(10000);
-  http.setTimeout(20000);
-  String url = String(WORKER_URL);
-  url.replace("/ask", "/inbox");
-  int code = -1; String body;
-  if (http.begin(cli, url)) {
-    http.addHeader("X-Pen-Token", PEN_TOKEN);
-    code = http.GET();
-    if (code > 0) body = http.getString();
-    http.end();
-  }
+  String body;
+  int code = workerGet("/inbox", body);
+  Serial.printf("inbox -> %d (%u byte)\n", code, body.length());
   busyStop();
   wifiOff();
   activity();
   if (code != 200) { msg("Note", "Errore " + String(code), "", "tasto per uscire"); return -1; }
+  loadNotes(notes);   // ricarico: intanto le note possono essere cambiate dal cavo
   int added = 0, from = 0;
   while (from < (int)body.length() && notes.size() < MAX_NOTES) {
     int nl = body.indexOf('\n', from);
@@ -1085,6 +1162,14 @@ int fetchInbox(std::vector<String>& notes) {
   return added;
 }
 
+// dove sta la nota "orig" dopo aver ricaricato: di solito ancora in "i", ma dal cavo ne possono
+// essere arrivate o sparite altre mentre la penna la mostrava; -1 se non c'e' piu'
+int findNote(const std::vector<String>& notes, const String& orig, int i) {
+  if (i >= 0 && i < (int)notes.size() && notes[i] == orig) return i;
+  for (int k = 0; k < (int)notes.size(); k++) if (notes[k] == orig) return k;
+  return -1;
+}
+
 void notesMenu() {
   if (!fsOk) { msg("Note", "Memoria note", "non disponibile", "tasto per uscire"); return; }
   std::vector<String> notes;
@@ -1095,11 +1180,14 @@ void notesMenu() {
     items.push_back("+ Nuova nota");
     items.push_back("Scarica dal web");
     for (auto& n : notes) items.push_back(n);
-    sel = listSelect("Note (" + String(notes.size()) + ")", items, sel);
+    sel = listSelect("Note (" + String(notes.size()) + ")", items, sel, &notesVer);
+    if (sel == -2) { sel = listSel; Serial.println("note cambiate dal cavo: aggiorno la lista"); continue; }
     if (sel < 0) return;
     if (sel == 0) {
       if (notes.size() >= MAX_NOTES) { msg("Note", "Troppe note:", "cancellane qualcuna", "tasto per uscire"); continue; }
       if (keyboardInput("Nuova nota", draftNote, MAX_TEXT_LEN) && draftNote.length()) {
+        loadNotes(notes);   // mentre scrivevi ne possono essere arrivate dal cavo: non le perdo
+        if (notes.size() >= MAX_NOTES) { msg("Note", "Troppe note:", "cancellane qualcuna", "tasto per uscire"); continue; }
         notes.insert(notes.begin(), draftNote);
         draftNote = "";
         if (!saveNotes(notes)) msg("Note", "Errore nel salvare", "", "tasto per uscire");
@@ -1115,17 +1203,20 @@ void notesMenu() {
       continue;
     }
     int i = sel - 2;
+    String orig = notes[i];
     int a = listSelect("Nota", {"Leggi", "Modifica", "Elimina"});
-    if (a == 0) textView(notes[i]);
+    if (a == 0) textView(orig);
     else if (a == 1) {
-      String t = notes[i];
+      String t = orig;
       if (keyboardInput("Nota", t, 400)) {
         loadNotes(notes);
-        if (i < (int)notes.size()) { if (t.length()) notes[i] = t; else notes.erase(notes.begin() + i); saveNotes(notes); }
+        int j = findNote(notes, orig, i);
+        if (j >= 0) { if (t.length()) notes[j] = t; else notes.erase(notes.begin() + j); saveNotes(notes); }
       }
     } else if (a == 2 && confirm("Elimino la nota?")) {
       loadNotes(notes);
-      if (i < (int)notes.size()) { notes.erase(notes.begin() + i); saveNotes(notes); }
+      int j = findNote(notes, orig, i);
+      if (j >= 0) { notes.erase(notes.begin() + j); saveNotes(notes); }
       sel = 0;
     }
   }
@@ -1356,6 +1447,509 @@ void bootAnim() {
 }
 
 // =====================================================================================
+// Diagnosi Wi-Fi da seriale
+//   WIFI [opzioni]  prova di connessione alle reti salvate, con eventi e potenza TX letta dal driver
+//   AP [opzioni]    la penna fa da access point: dal PC si misura quanto trasmette davvero
+//   XTAL [opzioni]  errore del quarzo (ppm) rispetto ai beacon dei router vicini
+//   NET [p= n=]     prova completa come la usa la penna: Wi-Fi con le reti salvate + HTTPS al worker
+//   r               motivo dell'ultimo reset e storia degli avvii (brownout)
+// Opzioni (chiave=valore, separate da spazi; un numero da solo = potenza in dBm):
+//   p=8.5 potenza TX in dBm (2..21)   ch=11 canale fisso   bssid  aggancia il BSSID della scansione
+//   min=wpa|wpa2|wpa3|open  sicurezza minima   pmf=off|cap|req   ps=0|1|2 risparmio energetico del modem
+//   proto=b|bg|bgn  no11b  bw=20|40  cc (paese IT fisso, senza 802.11d)  all (scansione di tutti i canali)
+//   n=3 tentativi  t=12 secondi per tentativo  log=0..3 log del driver Wi-Fi  cal (rifa' la calibrazione RF)
+//   ssid=NOME (solo quella rete)  sweep (AP: potenza a gradini)
+// =====================================================================================
+RTC_NOINIT_ATTR uint32_t rstMagic, rstCount, rstHist[8];   // sopravvive a reset e deep sleep, non al distacco della corrente
+
+void noteReset() {
+  if (rstMagic != 0x5EA6A1E5) { rstMagic = 0x5EA6A1E5; rstCount = 0; memset(rstHist, 0, sizeof rstHist); }
+  rstHist[rstCount % 8] = (uint32_t)esp_reset_reason();
+  rstCount++;
+}
+
+const char* resetName(int r) {
+  static const char* n[] = {"UNKNOWN", "POWERON", "EXT", "SW", "PANIC", "INT_WDT", "TASK_WDT", "WDT", "DEEPSLEEP",
+                            "BROWNOUT", "SDIO", "USB", "JTAG", "EFUSE", "PWR_GLITCH", "CPU_LOCKUP"};
+  return (r >= 0 && r < 16) ? n[r] : "?";
+}
+
+void printReset() {
+  int brown = 0;
+  Serial.printf("reset: %s (%d), avvii dall'accensione: %u, ultimi:", resetName(esp_reset_reason()), (int)esp_reset_reason(), (unsigned)rstCount);
+  for (uint32_t k = rstCount > 8 ? rstCount - 8 : 0; k < rstCount; k++) {
+    int r = rstHist[k % 8];
+    Serial.printf(" %s", resetName(r));
+    if (r == ESP_RST_BROWNOUT) brown++;
+  }
+  readPower();
+  Serial.printf("\nbrownout tra questi: %d, Vbat %.2f V, USB %d, acceso da %lu s\n", brown, vbat, usb, millis() / 1000);
+}
+
+// log del driver Wi-Fi sulla seriale USB (di serie va sulla UART0 ed e' spento: CONFIG_LOG_MAXIMUM_LEVEL=1)
+static int serialVprintf(const char* fmt, va_list ap) {
+  if (xPortInIsrContext()) return 0;
+  char b[200];
+  int n = vsnprintf(b, sizeof b, fmt, ap);
+  if (n > 0) Serial.write((const uint8_t*)b, n < (int)sizeof b ? n : (int)sizeof b - 1);
+  return n;
+}
+void wifiDriverLog(int lvl) {   // 0 = solo errori, 1 = info (stati), 2 = debug, 3 = verbose
+  static bool hooked = false;
+  if (lvl > 0 && !hooked) { esp_log_set_vprintf(serialVprintf); hooked = true; }
+  esp_log_level_set("wifi", lvl > 0 ? ESP_LOG_VERBOSE : ESP_LOG_ERROR);
+  esp_wifi_internal_set_log_level((wifi_log_level_t)(lvl > 0 ? (int)WIFI_LOG_INFO + lvl - 1 : (int)WIFI_LOG_ERROR));
+  if (lvl > 0) esp_wifi_internal_set_log_mod(WIFI_LOG_MODULE_ALL, WIFI_LOG_SUBMODULE_ALL, true);
+}
+
+struct WOpt {
+  float dbm = 0; int ch = 0; bool bssid = false; int minAuth = -1; int pmf = 1; int ps = -1;
+  int proto = 0; bool no11b = false; int bw = 0; int n = 3; int t = 0; int log = 0;
+  bool cal = false; bool cc = false; bool all = false; bool sweep = false; String ssid;
+};
+
+int authFromStr(const String& v) {
+  if (v == "open") return WIFI_AUTH_OPEN;
+  if (v == "wep") return WIFI_AUTH_WEP;
+  if (v == "wpa") return WIFI_AUTH_WPA_PSK;
+  if (v == "wpa2") return WIFI_AUTH_WPA2_PSK;
+  if (v == "wpa3") return WIFI_AUTH_WPA3_PSK;
+  return v.toInt();
+}
+
+void parseOpts(String s, WOpt& o) {
+  s.trim();
+  while (s.length()) {
+    int sp = s.indexOf(' ');
+    String tok = sp < 0 ? s : s.substring(0, sp);
+    s = sp < 0 ? "" : s.substring(sp + 1);
+    s.trim();
+    if (!tok.length()) continue;
+    int eq = tok.indexOf('=');
+    String k = eq < 0 ? tok : tok.substring(0, eq), v = eq < 0 ? "" : tok.substring(eq + 1);
+    k.toLowerCase();
+    if (eq < 0 && (isdigit((unsigned char)k[0]) || k[0] == '.')) { o.dbm = k.toFloat(); continue; }
+    if (k == "p") o.dbm = v.toFloat();
+    else if (k == "ch") o.ch = v.toInt();
+    else if (k == "bssid") o.bssid = v != "0";
+    else if (k == "min") o.minAuth = authFromStr(v);
+    else if (k == "pmf") o.pmf = v == "off" ? 0 : v == "req" ? 2 : v == "cap" ? 1 : v.toInt();
+    else if (k == "ps" || k == "sleep") o.ps = constrain(v.toInt(), 0, 2);
+    else if (k == "proto") {
+      o.proto = 0;
+      if (v.indexOf('b') >= 0) o.proto |= WIFI_PROTOCOL_11B;
+      if (v.indexOf('g') >= 0) o.proto |= WIFI_PROTOCOL_11G;
+      if (v.indexOf('n') >= 0) o.proto |= WIFI_PROTOCOL_11N;
+    }
+    else if (k == "no11b") o.no11b = v != "0";
+    else if (k == "bw") o.bw = v.toInt();
+    else if (k == "n") o.n = constrain(v.toInt(), 1, 30);
+    else if (k == "t") o.t = constrain(v.toInt(), 2, 120);
+    else if (k == "log") o.log = constrain(v.toInt(), 0, 3);
+    else if (k == "cal") o.cal = v != "0";
+    else if (k == "cc") o.cc = v != "0";
+    else if (k == "all") o.all = v != "0";
+    else if (k == "sweep") o.sweep = v != "0";
+    else if (k == "ssid") o.ssid = v;
+    else Serial.printf("opzione sconosciuta: %s\n", tok.c_str());
+  }
+}
+
+int optQdbm(const WOpt& o) { return o.dbm > 0 ? constrain((int)lroundf(o.dbm * 4), 8, 84) : 0; }
+
+int txNow() { int8_t p = 0; esp_wifi_get_max_tx_power(&p); return p; }
+
+void printCountry(const char* what) {
+  wifi_country_t c;
+  if (esp_wifi_get_country(&c) == ESP_OK)
+    Serial.printf("%s: paese %c%c, canali %d-%d, max %d dBm, policy %s\n", what, c.cc[0] ? c.cc[0] : '?', c.cc[1] ? c.cc[1] : '?',
+                  c.schan, c.schan + c.nchan - 1, c.max_tx_power, c.policy == WIFI_COUNTRY_POLICY_AUTO ? "auto (802.11d)" : "manuale");
+}
+
+// stampa gli eventi arrivati dall'ultima volta; restituisce 1 = connesso con IP, 2 = disconnesso
+int wevShown = 0;
+int wevPrint(uint32_t t0) {
+  int res = 0;
+  while (wevShown < wevN) {
+    WEv& e = wev[wevShown++];
+    Serial.printf("  %6ld ms  %s", (long)(e.ms - t0), Network.eventName((arduino_event_id_t)e.id));
+    if (e.id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      Serial.printf("  motivo %d %s, RSSI %d", e.reason, WiFi.STA.disconnectReasonName((wifi_err_reason_t)e.reason), e.rssi);
+      res |= 2;
+    }
+    if (e.id == ARDUINO_EVENT_WIFI_STA_GOT_IP) res |= 1;
+    Serial.println();
+  }
+  return res;
+}
+void wevClear() { wevN = 0; wevShown = 0; }
+
+struct Target { bool found = false; uint8_t bssid[6] = {0}; int ch = 0; int rssi = -127; };
+
+// scansione con tutti i dettagli; tg = BSSID piu' forte della rete cercata
+Target scanPrint(const String& want) {
+  Target tg;
+  int n = WiFi.scanNetworks(false, true);
+  Serial.printf("reti trovate: %d (potenza TX %d qdBm)\n", n, txNow());
+  for (int i = 0; i < n; i++) {
+    wifi_ap_record_t* r = (wifi_ap_record_t*)WiFi.getScanInfoByIndex(i);
+    if (!r) continue;
+    Serial.printf("  %-24.24s %02x:%02x:%02x:%02x:%02x:%02x ch %2d%s RSSI %4d auth %d cif %d/%d phy %s%s%s%s paese %c%c max %d\n",
+                  (const char*)r->ssid, r->bssid[0], r->bssid[1], r->bssid[2], r->bssid[3], r->bssid[4], r->bssid[5],
+                  r->primary, r->second == WIFI_SECOND_CHAN_ABOVE ? "+" : r->second == WIFI_SECOND_CHAN_BELOW ? "-" : " ",
+                  r->rssi, (int)r->authmode, (int)r->pairwise_cipher, (int)r->group_cipher,
+                  r->phy_11b ? "b" : "", r->phy_11g ? "g" : "", r->phy_11n ? "n" : "", r->phy_11ax ? "ax" : "",
+                  r->country.cc[0] ? r->country.cc[0] : '-', r->country.cc[1] ? r->country.cc[1] : '-', r->country.max_tx_power);
+    if (want.length() && want == (const char*)r->ssid && r->rssi > tg.rssi) {
+      tg.found = true; memcpy(tg.bssid, r->bssid, 6); tg.ch = r->primary; tg.rssi = r->rssi;
+    }
+  }
+  WiFi.scanDelete();
+  return tg;
+}
+
+void wifiDiag(const String& args) {
+  WOpt o;
+  parseOpts(args, o);
+  if (!o.t) o.t = 12;
+  int q = optQdbm(o);
+  Serial.printf("WIFI: potenza %s%d qdBm, ch %d, bssid %d, min %d, pmf %d, ps %d, proto %d, no11b %d, bw %d, cc %d, all %d, n %d, t %d s, log %d\n",
+                q ? "" : "default ", q, o.ch, o.bssid, o.minAuth, o.pmf, o.ps, o.proto, o.no11b, o.bw, o.cc, o.all, o.n, o.t, o.log);
+  printReset();
+  WiFi.mode(WIFI_OFF);
+  delay(50);
+  if (o.cal) Serial.printf("calibrazione RF cancellata (%d): all'accensione del Wi-Fi la rifa' completa\n", (int)esp_phy_erase_cal_data_in_nvs());
+  if (!wifiStaOn()) { Serial.println("ERR: lo STA non parte"); Serial.println("END"); return; }
+  wifiDriverLog(o.log);
+  wifi_country_t cty0; esp_wifi_get_country(&cty0);
+  wifi_bandwidth_t bw0 = WIFI_BW_HT20; esp_wifi_get_bandwidth(WIFI_IF_STA, &bw0);
+  wifi_ps_type_t ps0 = WiFi.getSleep();
+  printCountry("all'avvio");
+  if (o.cc) { esp_wifi_set_country_code("IT", false); printCountry("dopo cc"); }
+  if (q) esp_wifi_set_max_tx_power(q);
+  Serial.printf("potenza TX dopo lo start: chiesta %d, letta %d qdBm\n", q, txNow());
+
+  std::vector<Net> nets = loadNets();
+  if (o.ssid.length()) {
+    std::vector<Net> only;
+    for (auto& x : nets) if (x.ssid == o.ssid) only.push_back(x);
+    if (only.empty()) only.push_back({o.ssid, ""});
+    nets = only;
+  }
+  Target tg = scanPrint(nets.empty() ? String("") : nets[0].ssid);
+
+  for (size_t ni = 0; ni < nets.size(); ni++) {
+    const Net& net = nets[ni];
+    if (ni > 0) tg = scanPrint(net.ssid);
+    if (tg.found) Serial.printf("rete %s: BSSID piu' forte %02x:%02x:%02x:%02x:%02x:%02x canale %d RSSI %d\n", net.ssid.c_str(),
+                                tg.bssid[0], tg.bssid[1], tg.bssid[2], tg.bssid[3], tg.bssid[4], tg.bssid[5], tg.ch, tg.rssi);
+    else Serial.printf("rete %s: non vista nella scansione\n", net.ssid.c_str());
+
+    WiFi.setAutoReconnect(false);   // i tentativi li conto io
+    WiFi.setMinSecurity(o.minAuth >= 0 ? (wifi_auth_mode_t)o.minAuth : WIFI_AUTH_WPA2_PSK);
+    WiFi.setScanMethod(o.all ? WIFI_ALL_CHANNEL_SCAN : WIFI_FAST_SCAN);
+    if (o.ps >= 0) WiFi.setSleep((wifi_ps_type_t)o.ps);
+    int ch = o.ch;
+    const uint8_t* bs = nullptr;
+    if (o.bssid && tg.found) { bs = tg.bssid; if (!ch) ch = tg.ch; }
+    WiFi.begin(net.ssid.c_str(), net.pass.length() ? net.pass.c_str() : nullptr, ch, bs, false);   // configura senza connettere
+
+    wifi_config_t c;
+    esp_wifi_get_config(WIFI_IF_STA, &c);
+    if (o.pmf == 2) c.sta.pmf_cfg.required = true;
+    bool restart = o.pmf == 0 || o.no11b;   // queste due si possono cambiare solo a Wi-Fi fermo
+    if (restart) esp_wifi_stop();
+    esp_wifi_set_config(WIFI_IF_STA, &c);
+    if (o.pmf == 0) Serial.printf("PMF spento: %s\n", esp_err_to_name(esp_wifi_disable_pmf_config(WIFI_IF_STA)));
+    if (o.no11b) Serial.printf("velocita' 11b spente: %s\n", esp_err_to_name(esp_wifi_config_11b_rate(WIFI_IF_STA, true)));
+    if (restart) {
+      esp_wifi_start();
+      uint32_t t1 = millis();
+      while (!WiFi.STA.started() && millis() - t1 < 1500) delay(5);
+      delay(150);   // lascia passare gli eventi STOP/START
+    }
+    if (o.proto) Serial.printf("protocollo %d: %s\n", o.proto, esp_err_to_name(esp_wifi_set_protocol(WIFI_IF_STA, o.proto)));
+    if (o.bw) Serial.printf("banda %d MHz: %s\n", o.bw, esp_err_to_name(esp_wifi_set_bandwidth(WIFI_IF_STA, o.bw == 40 ? WIFI_BW_HT40 : WIFI_BW_HT20)));
+    if (q) esp_wifi_set_max_tx_power(q);
+    wifi_ps_type_t psNow = WIFI_PS_NONE; esp_wifi_get_ps(&psNow);
+    uint8_t protoNow = 0; esp_wifi_get_protocol(WIFI_IF_STA, &protoNow);
+    Serial.printf("prima di connettere: potenza %d qdBm, ps %d, protocollo %d, canale %d, bssid %s, minimo %d, pmf req %d\n",
+                  txNow(), (int)psNow, protoNow, ch, bs ? "si" : "no", (int)c.sta.threshold.authmode, (int)c.sta.pmf_cfg.required);
+
+    int ok = 0;
+    String why;
+    for (int k = 1; k <= o.n; k++) {
+      activity();
+      wevClear();
+      uint32_t t0 = millis();
+      int lastPw = txNow();
+      Serial.printf("tentativo %d/%d\n", k, o.n);
+      esp_err_t e = esp_wifi_connect();
+      if (e != ESP_OK) Serial.printf("  esp_wifi_connect: %s\n", esp_err_to_name(e));
+      int res = 0;
+      while (millis() - t0 < (uint32_t)o.t * 1000UL && !res) {
+        delay(20);
+        int p2 = txNow();
+        if (p2 != lastPw) { Serial.printf("  %6ld ms  potenza TX cambiata: %d -> %d qdBm\n", (long)(millis() - t0), lastPw, p2); lastPw = p2; }
+        res = wevPrint(t0);
+      }
+      if (res & 1) {
+        IPAddress dns;
+        bool d = WiFi.hostByName("sneakypen-ai.fedefas-210.workers.dev", dns);
+        wifi_phy_mode_t pm = WIFI_PHY_MODE_11B; esp_wifi_sta_get_negotiated_phymode(&pm);
+        Serial.printf("  OK connesso in %lu ms: IP %s, RSSI %d, canale %d, phy %d, potenza %d qdBm, DNS worker %s\n", millis() - t0,
+                      WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), (int)WiFi.channel(), (int)pm, txNow(), d ? dns.toString().c_str() : "fallito");
+        ok++;
+        why += " OK";
+        esp_wifi_disconnect();
+        delay(300);
+        wevPrint(t0);
+        break;   // basta un successo
+      }
+      if (!res) { Serial.println("  nessuna risposta entro il tempo"); why += " T"; esp_wifi_disconnect(); }
+      else why += " " + String(lastDiscReason);
+      delay(300);
+      wevPrint(t0);
+    }
+    Serial.printf("RIASSUNTO %s: connesso %d volte, esiti:%s\n", net.ssid.c_str(), ok, why.c_str());
+  }
+
+  // rimette tutto com'era
+  esp_wifi_disconnect();
+  delay(100);
+  if (o.proto) esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+  if (o.bw) esp_wifi_set_bandwidth(WIFI_IF_STA, bw0);
+  esp_wifi_set_country(&cty0);
+  WiFi.setAutoReconnect(true);
+  WiFi.setMinSecurity(WIFI_AUTH_WPA2_PSK);
+  WiFi.setScanMethod(WIFI_FAST_SCAN);
+  WiFi.setSleep(ps0);
+  wifiDriverLog(0);
+  wifiOff();
+  if (o.no11b) esp_wifi_config_11b_rate(WIFI_IF_STA, false);   // a Wi-Fi fermo
+  activity();
+  Serial.println("END");
+}
+
+// La penna fa da access point (rete "SneakyPen-TEST" con password casuale): dal PC si legge
+// l'RSSI dei suoi beacon (1 Mbit/s, come le trame di autenticazione) a ogni potenza.
+void apDiag(const String& args) {
+  WOpt o;
+  o.ch = 11;
+  parseOpts(args, o);
+  if (!o.t) o.t = o.sweep ? 15 : 60;
+  if (!o.ch) o.ch = 11;
+  WiFi.mode(WIFI_OFF);
+  delay(50);
+  WiFi.mode(WIFI_AP);
+  uint32_t t0 = millis();
+  while (!WiFi.AP.started() && millis() - t0 < 1500) delay(5);
+  char pw[13];
+  for (int i = 0; i < 12; i++) pw[i] = 'a' + esp_random() % 26;
+  pw[12] = 0;
+  bool ok = WiFi.softAP("SneakyPen-TEST", pw, o.ch, 0, 1);
+  delay(300);
+  Serial.printf("AP SneakyPen-TEST %s, canale %d, MAC %s, potenza %d qdBm\n", ok ? "acceso" : "ERRORE", o.ch, WiFi.softAPmacAddress().c_str(), txNow());
+  static const int8_t steps[] = {84, 76, 68, 60, 52, 44, 34, 28, 20, 8};
+  int nSteps = o.sweep ? (int)sizeof steps : 1;
+  t0 = millis();
+  for (int s = 0; s < nSteps; s++) {
+    int q = o.sweep ? steps[s] : optQdbm(o);
+    if (q) esp_wifi_set_max_tx_power(q);
+    Serial.printf("[%5.1f s] potenza chiesta %d, letta %d qdBm\n", (millis() - t0) / 1000.0f, q, txNow());
+    uint32_t t1 = millis();
+    while (millis() - t1 < (uint32_t)o.t * 1000UL) { delay(100); activity(); }
+  }
+  Serial.printf("[%5.1f s] fine, stazioni collegate: %d\n", (millis() - t0) / 1000.0f, WiFi.softAPgetStationNum());
+  WiFi.softAPdisconnect(true);
+  wifiOff();
+  Serial.println("END");
+}
+
+// Errore del quarzo: in modalita' promiscua registro i beacon dei router (TSF del router, tempo locale della penna).
+// La pendenza TSF/tempo locale dice di quanti ppm il quarzo della penna differisce da quello del router.
+// 802.11 ammette +-25 ppm per lato: se la penna e' molto fuori, il router non decodifica quello che trasmette.
+struct Bcn { uint8_t ap; int8_t rssi; uint32_t lt; int64_t et; uint64_t tsf; };
+struct BAp { uint8_t mac[6]; char ssid[33]; uint8_t ch; };
+static Bcn* bcn = nullptr;
+static const int BCN_MAX = 3000;
+static volatile int bcnN = 0;
+static BAp bAps[24];
+static volatile int bApN = 0;
+static volatile uint8_t bCh = 0;
+
+static void promCb(void* buf, wifi_promiscuous_pkt_type_t type) {
+  if (type != WIFI_PKT_MGMT || !bcn) return;
+  const wifi_promiscuous_pkt_t* p = (const wifi_promiscuous_pkt_t*)buf;
+  const uint8_t* f = p->payload;
+  int len = p->rx_ctrl.sig_len;
+  if (len < 40 || f[0] != 0x80 || p->rx_ctrl.rx_state) return;   // solo beacon ricevuti senza errori
+  int64_t et = esp_timer_get_time();
+  int ap = -1;
+  for (int i = 0; i < bApN; i++) if (!memcmp(bAps[i].mac, f + 16, 6)) { ap = i; break; }
+  if (ap < 0) {
+    if (bApN >= 24) return;
+    ap = bApN;
+    memcpy(bAps[ap].mac, f + 16, 6);
+    int sl = (f[36] == 0) ? (f[37] < 32 ? f[37] : 32) : 0;   // elemento 0 = SSID
+    if (38 + sl > len) sl = 0;
+    memcpy(bAps[ap].ssid, f + 38, sl);
+    bAps[ap].ssid[sl] = 0;
+    bAps[ap].ch = bCh;
+    bApN = ap + 1;
+  }
+  int n = bcnN;
+  if (n >= BCN_MAX) return;
+  uint64_t tsf;
+  memcpy(&tsf, f + 24, 8);
+  bcn[n].ap = ap; bcn[n].rssi = p->rx_ctrl.rssi; bcn[n].lt = p->rx_ctrl.timestamp; bcn[n].et = et; bcn[n].tsf = tsf;
+  bcnN = n + 1;
+}
+
+void xtalReport() {
+  for (int a = 0; a < bApN; a++) {
+    int n = 0; long rs = 0;
+    uint32_t lt0 = 0; int64_t et0 = 0; uint64_t tsf0 = 0;
+    double mx = 0, my = 0, me = 0, xmax = 0;
+    for (int i = 0; i < bcnN; i++) {
+      if (bcn[i].ap != a) continue;
+      if (!n) { lt0 = bcn[i].lt; et0 = bcn[i].et; tsf0 = bcn[i].tsf; }
+      double x = (double)(uint32_t)(bcn[i].lt - lt0);
+      mx += x; my += (double)(int64_t)(bcn[i].tsf - tsf0); me += (double)(bcn[i].et - et0);
+      if (x > xmax) xmax = x;
+      rs += bcn[i].rssi; n++;
+    }
+    if (n < 30) continue;
+    mx /= n; my /= n; me /= n;
+    double sxx = 0, sxy = 0, see = 0, sey = 0;
+    for (int i = 0; i < bcnN; i++) {
+      if (bcn[i].ap != a) continue;
+      double x = (double)(uint32_t)(bcn[i].lt - lt0) - mx, y = (double)(int64_t)(bcn[i].tsf - tsf0) - my, e = (double)(bcn[i].et - et0) - me;
+      sxx += x * x; sxy += x * y; see += e * e; sey += e * y;
+    }
+    double b1 = sxy / sxx, b2 = sey / see, r2 = 0;
+    for (int i = 0; i < bcnN; i++) {
+      if (bcn[i].ap != a) continue;
+      double x = (double)(uint32_t)(bcn[i].lt - lt0) - mx, y = (double)(int64_t)(bcn[i].tsf - tsf0) - my;
+      r2 += (y - b1 * x) * (y - b1 * x);
+    }
+    BAp& A = bAps[a];
+    Serial.printf("  %-22.22s %02x:%02x:%02x:%02x:%02x:%02x ch %2d  beacon %4d in %5.1f s  RSSI %4ld  quarzo penna %+8.2f ppm (timer %+8.2f)  scarto %.1f us\n",
+                  A.ssid, A.mac[0], A.mac[1], A.mac[2], A.mac[3], A.mac[4], A.mac[5], A.ch, n, xmax / 1e6, rs / n,
+                  -(b1 - 1.0) * 1e6, -(b2 - 1.0) * 1e6, sqrt(r2 / n));
+  }
+}
+
+void xtalDiag(const String& args) {
+  WOpt o;
+  parseOpts(args, o);
+  if (!o.t) o.t = 12;
+  if (!bcn) bcn = (Bcn*)malloc(sizeof(Bcn) * BCN_MAX);
+  if (!bcn) { Serial.println("ERR memoria"); Serial.println("END"); return; }
+  WiFi.mode(WIFI_OFF);
+  delay(50);
+  wifiStaOn();
+  std::vector<int> chans;
+  if (o.ch) chans.push_back(o.ch);
+  else {
+    int n = WiFi.scanNetworks(false, true);
+    std::vector<std::pair<int, int>> v;   // (rssi, canale)
+    for (int i = 0; i < n; i++) v.push_back({(int)WiFi.RSSI(i), (int)WiFi.channel(i)});
+    WiFi.scanDelete();
+    std::sort(v.begin(), v.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first > b.first; });
+    for (auto& x : v) {
+      if (std::find(chans.begin(), chans.end(), x.second) == chans.end()) chans.push_back(x.second);
+      if (chans.size() >= 3) break;
+    }
+  }
+  bcnN = 0; bApN = 0;
+  wifi_promiscuous_filter_t flt;
+  flt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
+  esp_wifi_set_promiscuous_filter(&flt);
+  esp_wifi_set_promiscuous_rx_cb(promCb);
+  esp_wifi_set_promiscuous(true);
+  for (int ch : chans) {
+    bCh = ch;
+    esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    Serial.printf("ascolto i beacon sul canale %d per %d s\n", ch, o.t);
+    uint32_t t0 = millis();
+    while (millis() - t0 < (uint32_t)o.t * 1000UL) { delay(100); activity(); }
+  }
+  esp_wifi_set_promiscuous(false);
+  Serial.printf("beacon registrati: %d da %d router (quarzo penna = errore rispetto al router; tolleranza 802.11: +-25 ppm)\n", bcnN, bApN);
+  xtalReport();
+  wifiOff();
+  Serial.println("END");
+}
+
+// Prova completa, come la usa la penna: Wi-Fi con le reti salvate (wifiTry, potenza WIFI_TX_QDBM) e poi
+// HTTPS al worker con GET /inbox?peek=1, che non svuota le note in attesa. Stampa solo codice e byte, mai il contenuto.
+//   NET [p=<dBm> solo per questa prova] [n=<volte>, 3 di default]
+void netTest(const String& args) {
+  WOpt o;
+  parseOpts(args, o);
+  int keep = wifiTxQdbm;
+  if (optQdbm(o)) wifiTxQdbm = optQdbm(o);
+  auto nets = loadNets();
+  Serial.printf("NET: %u reti salvate, potenza %d qdBm, %d prove\n", (unsigned)nets.size(), wifiTxQdbm ? wifiTxQdbm : 80, o.n);
+  int okW = 0, okH = 0;
+  for (int k = 1; k <= o.n && nets.size(); k++) {
+    wifiOff();
+    delay(200);
+    uint32_t t0 = millis();
+    bool w = wifiSaved(nets);
+    uint32_t tw = millis() - t0;
+    if (!w) { Serial.printf("NET %d/%d: Wi-Fi non connesso (motivo %d) dopo %lu ms\n", k, o.n, wifiFailReason, tw); continue; }
+    okW++;
+    String ssid = WiFi.SSID();
+    int rssi = WiFi.RSSI(), ch = WiFi.channel(), pw = txNow();
+    String body;
+    uint32_t t1 = millis();
+    int code = workerGet("/inbox?peek=1", body);
+    uint32_t th = millis() - t1;
+    if (code == 200) okH++;
+    Serial.printf("NET %d/%d: Wi-Fi %s in %lu ms (RSSI %d, canale %d, potenza %d qdBm), HTTPS GET -> %d, %u byte in %lu ms%s%s\n",
+                  k, o.n, ssid.c_str(), tw, rssi, ch, pw, code, body.length(), th, code > 0 ? "" : ": ", code > 0 ? "" : body.c_str());
+  }
+  wifiOff();
+  wifiTxQdbm = keep;
+  Serial.printf("RIASSUNTO NET: Wi-Fi %d/%d, HTTPS 200 %d/%d\n", okW, o.n, okH, o.n);
+  activity();
+  Serial.println("END");
+}
+
+// FOTO [domanda]: lo stesso giro di "Foto e domanda" senza mirino e senza tastiera, per provarlo dal cavo.
+// Stampa byte e tempi di foto, Wi-Fi e invio, il codice HTTP e la risposta di Gemini.
+void photoTest(String q) {
+  q.trim();
+  uint32_t t0 = millis();
+  size_t len;
+  uint8_t* jpg = camCapture(len);
+  uint32_t t1 = millis();
+  if (!jpg) { Serial.println("FOTO: camera non riuscita"); Serial.println("END"); return; }
+  Serial.printf("FOTO: %u byte in %lu ms\n", (unsigned)len, (unsigned long)(t1 - t0));
+  bool w = wifiSaved(loadNets());
+  uint32_t t2 = millis();
+  if (!w) {
+    free(jpg);
+    wifiOff();
+    Serial.printf("FOTO: Wi-Fi non connesso (motivo %d) dopo %lu ms\n", wifiFailReason, (unsigned long)(t2 - t1));
+    Serial.println("END");
+    return;
+  }
+  Serial.printf("FOTO: Wi-Fi %s in %lu ms (RSSI %d, potenza %d qdBm)\n", WiFi.SSID().c_str(), (unsigned long)(t2 - t1), (int)WiFi.RSSI(), txNow());
+  String ans;
+  int code = postPhoto(jpg, len, q, ans);
+  uint32_t t3 = millis();
+  free(jpg);
+  wifiOff();
+  activity();
+  Serial.printf("FOTO: invio e risposta HTTP %d in %lu ms (%u caratteri)\n", code, (unsigned long)(t3 - t2), ans.length());
+  Serial.println(ans);
+  Serial.println("END");
+}
+
+// =====================================================================================
 // Seriale: comandi di debug (una lettera) e protocollo note per la pagina web (Web Serial)
 //   HELLO            -> SNEAKYPEN <versione>
 //   NOTES            -> NOTE <i> <testo> ... poi END
@@ -1369,6 +1963,7 @@ bool saveNotes(const std::vector<String>& v);
 void serialLine(String l) {
   l.trim();
   if (!l.length()) return;
+  activity();   // chi parla con la penna dalla seriale la sta usando
   std::vector<String> notes;
   if (l == "HELLO") { Serial.printf("SNEAKYPEN %s\n", FW_VERSION); return; }
   if (l == "NOTES") {
@@ -1383,7 +1978,9 @@ void serialLine(String l) {
     if (!t.length() || notes.size() >= MAX_NOTES) { Serial.println("ERR piena o vuota"); return; }
     if (t.length() > 400) t = t.substring(0, 400);
     notes.insert(notes.begin(), t);
-    Serial.println(saveNotes(notes) ? "OK " + String(notes.size()) : "ERR salvataggio");
+    bool ok = saveNotes(notes);
+    if (ok) notesVer++;
+    Serial.println(ok ? "OK " + String(notes.size()) : "ERR salvataggio");
     activity();
     return;
   }
@@ -1395,7 +1992,9 @@ void serialLine(String l) {
     if (i < 0 || i >= (int)notes.size()) { Serial.println("ERR indice"); return; }
     if (l[0] == 'D') notes.erase(notes.begin() + i);
     else { String t = sp < 0 ? "" : rest.substring(sp + 1); t.trim(); if (!t.length()) { Serial.println("ERR vuota"); return; } notes[i] = t; }
-    Serial.println(saveNotes(notes) ? "OK" : "ERR salvataggio");
+    bool ok = saveNotes(notes);
+    if (ok) notesVer++;
+    Serial.println(ok ? "OK" : "ERR salvataggio");
     activity();
     return;
   }
@@ -1416,21 +2015,11 @@ void serialLine(String l) {
     camOff();
     return;
   }
-  if (l == "WIFI" || l.startsWith("WIFI ")) {      // diagnosi: WIFI oppure WIFI 8 (potenza in dBm)
-    wifiTxQdbm = l.length() > 5 ? (int)(l.substring(5).toFloat() * 4) : 0;
-    WiFi.mode(WIFI_STA); wifiPower(); WiFi.disconnect();
-    int n = WiFi.scanNetworks();
-    Serial.printf("reti trovate: %d (potenza TX %d qdBm)\n", n, (int)WiFi.getTxPower());
-    for (int i = 0; i < n; i++) Serial.printf("  %-28s RSSI %4d  canale %2d  auth %d\n", WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i), (int)WiFi.channel(i), (int)WiFi.encryptionType(i));
-    WiFi.scanDelete();
-    for (auto& net : loadNets()) {
-      bool ok = wifiTry(net.ssid, net.pass, 15000);
-      if (ok) { Serial.printf("OK connesso, RSSI %d\n", (int)WiFi.RSSI()); break; }
-    }
-    wifiOff();
-    Serial.println("END");
-    return;
-  }
+  if (l == "FOTO" || l.startsWith("FOTO ")) { photoTest(l.substring(4)); return; }   // foto + Gemini dal cavo
+  if (l == "WIFI" || l.startsWith("WIFI ")) { wifiDiag(l.substring(4)); return; }   // diagnosi Wi-Fi (opzioni sopra wifiDiag)
+  if (l == "AP" || l.startsWith("AP ")) { apDiag(l.substring(2)); return; }
+  if (l == "XTAL" || l.startsWith("XTAL ")) { xtalDiag(l.substring(4)); return; }
+  if (l == "NET" || l.startsWith("NET ")) { netTest(l.substring(3)); return; }
   char c = l[0];
   if (l.length() != 1) { Serial.println("ERR comando"); return; }
   if (c == 'i') {
@@ -1448,8 +2037,9 @@ void serialLine(String l) {
   } else if (c == 'c') {
     Serial.printf("calibrazione: X=asse %d (%+d), Y=asse %d (%+d), soglia %.2f g\n", axX, sgX, axY, sgY, NAV_DEAD);
   } else if (c == 'b') { readPower(); Serial.printf("Vbat %.2f V, USB %d\n", vbat, usb); }
+  else if (c == 'r') printReset();
   else if (c == 'z') goSleep();
-  else if (c == 'h') Serial.println("i = IMU, t = inclinazione, c = taratura, b = batteria, z = deep sleep, NOTES / ADD / SET / DEL, WIFI, CAM, SNAP");
+  else if (c == 'h') Serial.println("i = IMU, t = inclinazione, c = taratura, b = batteria, r = reset, z = deep sleep, NOTES / ADD / SET / DEL, WIFI / AP / XTAL / NET [opzioni], CAM, SNAP, FOTO [domanda]");
 }
 
 void serialCmd() {
@@ -1465,6 +2055,7 @@ void serialCmd() {
 // Avvio e ciclo principale
 // =====================================================================================
 void setup() {
+  noteReset();
   Serial.begin(115200);
   camOff();                         // camera spenta
   btnInit();
@@ -1488,7 +2079,7 @@ void setup() {
   loadImuCal();
   readPower();
   activity();
-  Serial.printf("SneakyPen v%s, reset %d, Vbat %.2f, USB %d\n", FW_VERSION, (int)esp_reset_reason(), vbat, usb);
+  Serial.printf("SneakyPen v%s, reset %s, Vbat %.2f, USB %d\n", FW_VERSION, resetName(esp_reset_reason()), vbat, usb);
   bootAnim();
   for (int i = 0; i < 20; i++) { imuUpdate(); delay(10); }
   if (!cal) calibrate();
