@@ -910,7 +910,10 @@ static const int CAM_IO[] = {CAM_PIN_XCLK, CAM_PIN_SIOD, CAM_PIN_SIOC, CAM_PIN_D
                              CAM_PIN_D4, CAM_PIN_D5, CAM_PIN_D6, CAM_PIN_D7, CAM_PIN_VSYNC, CAM_PIN_HREF, CAM_PIN_PCLK};
 
 // spegne la camera: se i pin restassero pilotati, la camera si alimenterebbe da quelli
+bool camTestOn = false;   // "CAM on": camera alimentata e XCLK acceso con ledc, per le misure col tester
+
 void camOff() {
+  if (camTestOn) { ledcDetach(CAM_PIN_XCLK); camTestOn = false; }
   if (camOn) esp_camera_deinit();
   camOn = false;
   for (int p : CAM_IO) pinMode(p, INPUT);
@@ -1949,6 +1952,97 @@ void photoTest(String q) {
   Serial.println("END");
 }
 
+// Quando esp_camera_init non riconosce il sensore: accende camera e XCLK, cerca chi risponde sul bus SCCB
+// (porta I2C 1) e stampa i registri di identificazione dei sensori piu' comuni, per capire che camera e'.
+//   OV2640: indirizzo 0x30, banco 1 (0xFF=1) 0x0A/0x0B = 26/4x, MID 0x1C/0x1D = 7f/a2
+//   OV7670 / OV7725: 0x21, 0x0A/0x0B = 76/73 / 77/21     OV3660 / OV5640: 0x3c, 0x300A/0x300B = 36/60 / 56/40
+//   GC2145 / GC032A: 0x3c / 0x21, 0xF0/0xF1 = 21/45 / 23/2a     GC0308: 0x21, 0x00 = 9b
+static int sccbRead8(uint8_t a, uint8_t r) {
+  Wire1.beginTransmission(a); Wire1.write(r);
+  if (Wire1.endTransmission(true) != 0) return -1;
+  if (Wire1.requestFrom((int)a, 1) != 1) return -1;
+  return Wire1.read();
+}
+static int sccbRead16(uint8_t a, uint16_t r) {
+  Wire1.beginTransmission(a); Wire1.write(r >> 8); Wire1.write(r & 0xFF);
+  if (Wire1.endTransmission(true) != 0) return -1;
+  if (Wire1.requestFrom((int)a, 1) != 1) return -1;
+  return Wire1.read();
+}
+static void sccbShow(const char* name, int v) {
+  if (v < 0) Serial.printf(" %s=--", name); else Serial.printf(" %s=%02x", name, v);
+}
+
+// livelli di SIOD/SIOC senza pull-up interni: col bus fermo i pull-up 4,7k verso CAM_3V3 li tengono a 1,
+// quindi 0 con la camera accesa vuol dire CAM_3V3 assente, pull-up mancanti o linea in corto
+static void camLines(const char* when) {
+  pinMode(CAM_PIN_SIOD, INPUT);
+  pinMode(CAM_PIN_SIOC, INPUT);
+  delay(5);
+  Serial.printf("  %s: SIOD %d, SIOC %d\n", when, digitalRead(CAM_PIN_SIOD), digitalRead(CAM_PIN_SIOC));
+}
+
+// il sensore e' vivo? Con XCLK acceso VSYNC/HREF/PCLK cambiano di continuo anche senza configurarlo
+static void camActivity() {
+  const int pins[] = {CAM_PIN_VSYNC, CAM_PIN_HREF, CAM_PIN_PCLK, CAM_PIN_D7};
+  const char* names[] = {"VSYNC", "HREF", "PCLK", "D7"};
+  int last[4], changes[4] = {0, 0, 0, 0};
+  for (int i = 0; i < 4; i++) { pinMode(pins[i], INPUT); last[i] = digitalRead(pins[i]); }
+  uint32_t t0 = millis();
+  while (millis() - t0 < 300)
+    for (int i = 0; i < 4; i++) { int v = digitalRead(pins[i]); if (v != last[i]) { changes[i]++; last[i] = v; } }
+  Serial.print("  cambi in 300 ms:");
+  for (int i = 0; i < 4; i++) Serial.printf(" %s %d", names[i], changes[i]);
+  Serial.println();
+}
+
+void camProbe(uint32_t xclkHz, int powerupMs) {
+  camOff();
+  delay(200);
+  camLines("camera spenta");
+  pinMode(CAM_PIN_EN_N, OUTPUT);
+  digitalWrite(CAM_PIN_EN_N, CAM_POWER_ON);
+  delay(powerupMs);
+  camLines("camera accesa");
+  bool clk = ledcAttach(CAM_PIN_XCLK, xclkHz, 1);   // senza XCLK molti sensori non rispondono
+  if (clk) ledcWrite(CAM_PIN_XCLK, 1);
+  Serial.printf("  XCLK %.1f MHz dopo %d ms di accensione\n", xclkHz / 1e6, powerupMs);
+  delay(50);
+  camLines(clk ? "con XCLK" : "XCLK NON partito");
+  camActivity();
+  bool bus = Wire1.begin(CAM_PIN_SIOD, CAM_PIN_SIOC, 100000);
+  Serial.printf("  Wire1 %s; 0x21/0x30/0x3c ->", bus ? "ok" : "NON partito");
+  for (uint8_t a : {0x21, 0x30, 0x3c}) { Wire1.beginTransmission(a); Serial.printf(" %d", Wire1.endTransmission(true)); }
+  Serial.println("  (0 = risponde, 2 = nessuno, 4/5 = bus bloccato)");
+  Serial.printf("SCCB: rispondono:");
+  std::vector<uint8_t> found;
+  for (uint8_t a = 0x08; a < 0x78; a++) {
+    Wire1.beginTransmission(a);
+    if (Wire1.endTransmission(true) == 0) { found.push_back(a); Serial.printf(" 0x%02x", a); }
+  }
+  Serial.println(found.empty() ? " nessuno (flat, alimentazione o pin SIOD/SIOC)" : "");
+  for (uint8_t a : found) {
+    Serial.printf("  0x%02x:", a);
+    sccbShow("00", sccbRead8(a, 0x00));
+    sccbShow("0A", sccbRead8(a, 0x0A));
+    sccbShow("0B", sccbRead8(a, 0x0B));
+    sccbShow("F0", sccbRead8(a, 0xF0));
+    sccbShow("F1", sccbRead8(a, 0xF1));
+    sccbShow("300A", sccbRead16(a, 0x300A));
+    sccbShow("300B", sccbRead16(a, 0x300B));
+    Wire1.beginTransmission(a); Wire1.write(0xFF); Wire1.write(0x01); Wire1.endTransmission(true);   // OV2640: banco sensore
+    Serial.print(" | banco 1:");
+    sccbShow("0A", sccbRead8(a, 0x0A));
+    sccbShow("0B", sccbRead8(a, 0x0B));
+    sccbShow("1C", sccbRead8(a, 0x1C));
+    sccbShow("1D", sccbRead8(a, 0x1D));
+    Serial.println();
+  }
+  Wire1.end();
+  if (clk) ledcDetach(CAM_PIN_XCLK);
+  camOff();
+}
+
 // =====================================================================================
 // Seriale: comandi di debug (una lettera) e protocollo note per la pagina web (Web Serial)
 //   HELLO            -> SNEAKYPEN <versione>
@@ -2008,11 +2102,30 @@ void serialLine(String l) {
     Serial.println("END");
     return;
   }
-  if (l == "CAM") {                               // la camera risponde? (accensione e riconoscimento)
+  if (l == "CAM on") {      // per misurare col tester: camera alimentata e XCLK acceso finche' non arriva "CAM off"
+    camOff();
+    pinMode(CAM_PIN_EN_N, OUTPUT);
+    digitalWrite(CAM_PIN_EN_N, CAM_POWER_ON);
+    camTestOn = ledcAttach(CAM_PIN_XCLK, CAM_XCLK_HZ, 1);
+    if (camTestOn) ledcWrite(CAM_PIN_XCLK, 1);
+    Serial.printf("camera accesa, XCLK %s: misura CAM_3V3, 2,8 V (U6) e 1,2 V (U7), poi CAM off\n", camTestOn ? "acceso" : "NON partito");
+    return;
+  }
+  if (l == "CAM off") { camOff(); Serial.println("camera spenta"); return; }
+  if (l == "CAM" || l.startsWith("CAM ")) {   // la camera risponde? Se no, diagnosi del bus SCCB
+    // opzioni solo per la diagnosi: CAM xclk=10 (MHz) t=500 (ms di attesa dopo l'accensione)
+    uint32_t xclk = CAM_XCLK_HZ;
+    int tOn = CAM_POWERUP_MS;
+    int k = l.indexOf("xclk=");
+    if (k > 0) xclk = (uint32_t)(l.substring(k + 5).toFloat() * 1000000);
+    k = l.indexOf(" t=");
+    if (k > 0) tOn = l.substring(k + 3).toInt();
     bool ok = camStart(PIXFORMAT_JPEG, FRAMESIZE_SVGA, 12, 1);
     sensor_t* s = ok ? esp_camera_sensor_get() : nullptr;
     Serial.printf("camera %s, PID 0x%02x\n", ok ? "ok" : "NON trovata", s ? s->id.PID : 0);
     camOff();
+    if (!ok) camProbe(xclk, tOn);
+    Serial.println("END");
     return;
   }
   if (l == "FOTO" || l.startsWith("FOTO ")) { photoTest(l.substring(4)); return; }   // foto + Gemini dal cavo

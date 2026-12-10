@@ -11,7 +11,7 @@ Penna AI per studenti (anche DSA). Si scrive una domanda oppure si fotografa il 
 - IMU: LSM6DSO su I2C 0x6A, INT1 su GPIO4. WHO_AM_I 0x0F = 0x6C.
 - Un solo tasto su GPIO1 (premuto = LOW, va bene per il risveglio dal deep sleep).
 - Batteria su GPIO2 (partitore 1M/1M, x2), USB presente su GPIO7 (partitore 100k/150k).
-- Camera OV2640 non ancora montata (alimentazione con GPIO21 LOW).
+- Camera OV2640 (alimentazione con GPIO21 LOW): collegata il 10/12, ma il sensore non risponde. Vedi "Problema 3".
 - Antenna chip Walsin RFANT3216120A5T con rete di accordo R16/C19 (montati: R16 = 0 Ω, C19 non montato). Vedi "Problema 1".
 - Mappa completa dei pin in `firmware/SneakyPen/sneakypen_pins.h` e in `docs/hardware.md`.
 
@@ -62,7 +62,8 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 - **Accensione/spegnimento:** GPIO21 LOW, 50 ms, `esp_camera_init` con SCCB sulla porta I2C 1 (la 0 è di display e IMU). Allo spegnimento `esp_camera_deinit` e **tutti i pin della camera in ingresso**, altrimenti la camera si alimenta dai pin.
 - Impostazioni in `config.h`: `CAM_FRAME`, `CAM_JPEG_Q`, `CAM_XCLK_HZ`, `CAM_SKIP_FRAMES`, `CAM_VFLIP`, `CAM_HMIRROR`.
 - Comandi seriali nuovi: `CAM` (accende la camera e stampa il PID, l'OV2640 è 0x26) e `SNAP` (scatta e manda il JPEG in base64: `JPEG <byte>`, righe da 76 caratteri, `END`). Servono a provare camera, messa a fuoco e inquadratura anche senza Wi-Fi.
-- Compilata il 10/12 con arduino-cli 1.4.1 e core esp32 3.3.7: 1.230.251 byte (39%), RAM globale 60 KB. **Non ancora provata sulla penna.**
+- Compilata il 10/12 con arduino-cli 1.4.1 e core esp32 3.3.7: 1.230.251 byte (39%), RAM globale 60 KB.
+- **Prove del 10/12 (v0.4.1 sulla penna, camera collegata):** il sensore non risponde, quindi mirino, `SNAP` e `FOTO` non si sono ancora potuti provare. Il worker invece accetta le foto: un foglio finto (JPEG 1600x1200, 39 KB) mandato dal PC come lo manda la penna riceve la risposta giusta di Gemini in 1,3-1,5 s. Dettagli in "Problema 3".
 
 ## Cosa fa il firmware (dalla v0.3)
 
@@ -91,7 +92,8 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 | `HELLO` | `SNEAKYPEN 0.4.1` |
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
-| `CAM` | accende la camera, stampa `camera ok, PID 0x26` (o `NON trovata`) e la rispegne |
+| `CAM [xclk=10] [t=500]` | accende la camera, stampa `camera ok, PID 0x26` e la rispegne. Se non la trova fa la diagnosi: livelli di SIOD/SIOC a camera spenta e accesa, attività di VSYNC/HREF/PCLK/D7, scansione del bus SCCB e registri di identificazione di chi risponde. `xclk` (MHz) e `t` (ms dopo l'accensione) valgono solo per la diagnosi. Finisce con `END` |
+| `CAM on` / `CAM off` | tiene la camera accesa con XCLK, per misurare col tester CAM_3V3, 2,8 V (U6) e 1,2 V (U7); `CAM off` la spegne |
 | `SNAP` | scatta in UXGA e stampa `JPEG <byte>`, il JPEG in base64 a righe, `END` |
 | `FOTO [domanda]` | come Foto e domanda ma senza mirino e tastiera: scatta, si connette, manda la foto al worker e stampa byte, tempi, codice HTTP e la risposta di Gemini, poi `END`. Senza domanda Gemini spiega quello che vede |
 | `NET` oppure `NET p=7 n=5` | prova completa come la usa la penna: si connette alle reti salvate (potenza di `config.h`, oppure `p=` in dBm solo per la prova) e fa GET HTTPS al worker su `/inbox?peek=1`, che non svuota le note. Stampa tempi, RSSI, codice HTTP e byte, mai il contenuto. Finisce con `RIASSUNTO NET: Wi-Fi x/n, HTTPS 200 x/n` e `END` |
@@ -173,10 +175,28 @@ A 5 dBm la portata è ridotta: lontano dal router la penna può vedere la rete m
 - Si regola in `config.h`: `NAV_FAR` è la soglia, `NAV_REPEAT_MS` la velocità. Il comando `t` stampa l'inclinazione (in g) mentre muovi la penna, così si vede a quanto arrivi.
 - Taratura salvata: X = asse 1 (segno -1), Y = asse 2 (segno +1). Se le direzioni sono sbagliate, si rifà da Impostazioni.
 
-### 3. Da fare
+### 3. Camera: il sensore non risponde (10/12)
+
+Con la camera collegata e la v0.4.1, `CAM` dà sempre lo stesso risultato:
+
+- il driver dice "Detected camera not supported" (errore 0x106). È fuorviante: sul bus non risponde nessuno;
+- a camera spenta SIOD e SIOC sono a 0, a camera accesa salgono a 1. Quindi Q3 accende CAM_3V3 e i pull-up da 4,7k ci sono;
+- sul bus SCCB nessun indirizzo risponde (0x21, 0x30 e 0x3c danno NACK, la scansione completa non trova niente);
+- VSYNC, HREF, PCLK e D7 non cambiano mai in 300 ms: il sensore non sta funzionando;
+- non cambia niente con XCLK a 8, 10 o 20 MHz e con 50, 500 o 1000 ms di attesa dopo l'accensione.
+
+Non è il software: il sensore non è alimentato o non è collegato. Da controllare, in quest'ordine:
+
+1. Il flat: infilato fino in fondo, levetta del connettore chiusa, contatti dal lato giusto. Se è girato, i segnali finiscono sui pin sbagliati.
+2. Il modulo: che sensore è (sigla sul modulo) e se il suo connettore a 24 pin ha la stessa piedinatura del connettore della scheda.
+3. Le tensioni, con `CAM on`: CAM_3V3, 2,8 V all'uscita di U6 e 1,2 V all'uscita di U7. Poi `CAM off`.
+
+Dopo ogni prova: `CAM` (deve dire `camera ok, PID 0x26`), poi `SNAP`, poi `FOTO`.
+
+### 4. Da fare
 
 - Provare "Scarica dal web": note mandate dalla pagina e scaricate dalla penna via Wi-Fi. `NET` prova già il collegamento col worker.
-- Provare la camera sulla penna: `CAM`, poi `SNAP` (salvare il JPEG e controllare fuoco a ~20 cm, orientamento con `CAM_VFLIP`/`CAM_HMIRROR`, leggibilità del testo), poi `FOTO` e il flusso completo Foto e domanda dal menu.
+- Quando la camera risponde (vedi "Problema 3"): `SNAP` (salvare il JPEG e controllare fuoco a ~20 cm, orientamento con `CAM_VFLIP`/`CAM_HMIRROR`, leggibilità del testo), poi `FOTO` (quanto ci mette l'invio a 5 dBm) e il flusso completo Foto e domanda dal menu. Se l'invio è lento o fallisce si abbassano `CAM_FRAME`/`CAM_JPEG_Q`, non si alza la potenza Wi-Fi.
 - Se al momento dello scatto o dell'invio compare BROWNOUT nel reset reason, il 3,3 V cala: controllare C29/bulk e i tempi di accensione.
 - HTTPS con `setInsecure()`: per il prodotto va verificato il certificato (bundle CA).
 - Centratura del buco del display nella scocca: c'era uno sketch di test con punti, cornice e righello (`Downloads\SneakyPen_S3\firmware\sneakypen_dots` sul PC).
