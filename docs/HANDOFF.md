@@ -93,7 +93,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
 | `CAM [xclk=10] [t=500]` | accende la camera, stampa `camera ok, PID 0x26` e la rispegne. Se non la trova fa la diagnosi: livelli di SIOD/SIOC a camera spenta e accesa, attività di VSYNC/HREF/PCLK/D7, scansione del bus SCCB e registri di identificazione di chi risponde. `xclk` (MHz) e `t` (ms dopo l'accensione) valgono solo per la diagnosi. Finisce con `END` |
-| `CAM on` / `CAM off` | tiene la camera accesa con XCLK, per misurare col tester CAM_3V3, 2,8 V (U6) e 1,2 V (U7); `CAM off` la spegne. Finché il "Problema 3" non è risolto, solo col flat tolto |
+| `CAM on` / `CAM off` | tiene la camera accesa con XCLK, per misurare col tester CAM_3V3, 2,8 V (U6) e 1,2 V (U7); `CAM off` la spegne. Mai con il modulo del 10/12 inserito (vedi "Problema 3") |
 | `CAM pin` | il flat tocca? Legge ogni pin della camera col pull-up e col pull-down, a camera spenta e accesa: `-` = nessuno tiene il pin, `0`/`1` = tenuto basso/alto. Va confrontato con il flat tolto. Finisce con `END` |
 | `SNAP` | scatta in UXGA e stampa `JPEG <byte>`, il JPEG in base64 a righe, `END` |
 | `FOTO [domanda]` | come Foto e domanda ma senza mirino e tastiera: scatta, si connette, manda la foto al worker e stampa byte, tempi, codice HTTP e la risposta di Gemini, poi `END`. Senza domanda Gemini spiega quello che vede |
@@ -178,7 +178,7 @@ A 5 dBm la portata è ridotta: lontano dal router la penna può vedere la rete m
 
 ### 3. Camera: il sensore non risponde (10/12)
 
-**Per ora non accendere la camera con il modulo arrivato il 10/12 inserito.** Quindi niente `CAM`, `CAM on`, `CAM pin`, `SNAP`, `FOTO` né "Foto e domanda" finché non è tolto dal connettore. Se l'ipotesi qui sotto è giusta, il modulo riceve le alimentazioni sui pin sbagliati.
+**Il modulo arrivato il 10/12 è stato tolto e non va reinserito.** Con quel flat le alimentazioni del modulo finiscono sui pin sbagliati. Col connettore vuoto i comandi della camera si possono usare senza rischi.
 
 **Cosa si è visto** (v0.4.1, camera collegata):
 
@@ -191,7 +191,7 @@ A 5 dBm la portata è ridotta: lontano dal router la penna può vedere la rete m
   - U6, U7, Q3, R18, R19 e J3 risultano montati da JLCPCB.
 - **`CAM pin`:** il flat tocca, perché a camera spenta diversi pin sono tenuti bassi, cosa che un pin scollegato non fa. Ma a camera accesa due soli pin di J3 restano fermi a tensioni che un'uscita a 3,3 V non dà: J3.14 (Y8) a ~1,8 V e J3.21 (Y3) a ~0,7 V.
 
-**Ipotesi principale:** il flat arriva con i pin in ordine rovesciato, cioè il pin n del modulo va sul pin 25-n di J3.
+**Ipotesi principale, che regge dopo la prova di controllo:** il flat arriva con i pin in ordine rovesciato, cioè il pin n del modulo va sul pin 25-n di J3. Sarà confermata del tutto quando un modulo col flat rovesciato risponderà `PID 0x26`.
 
 - **Cosa spiega:** i pin 14 e 21 di J3 finirebbero proprio su DOVDD e AVDD del modulo, le due tensioni ferme che si vedono.
 - **Cosa comporta:** la massa del modulo finirebbe sui 1,2 V e l'alimentazione del suo core (DVDD) a massa.
@@ -200,12 +200,13 @@ A 5 dBm la portata è ridotta: lontano dal router la penna può vedere la rete m
 
 **Il modulo potrebbe essere stato stressato:** è stato acceso così una decina di volte per pochi decimi di secondo, e una volta per 4 s.
 
-**Prova di controllo (da fare):** togliere il flat e lanciare `CAM pin` due volte.
+**Prova di controllo, fatta il 10/12 col flat tolto** (`CAM pin` due volte, risultati uguali):
 
-- **Se i due pin fermi spariscono** e tutti i pin seguono i pull (`-`), la scheda è pulita e l'ipotesi regge.
-- **Se restano,** il problema è su J3 o sulla scheda e l'ipotesi cade.
-- **Regolatori:** col flat tolto si misurano in sicurezza, con `CAM on`, 2,8 V (U6) e 1,2 V (U7). Poi `CAM off`.
-- **Valori in mV:** la colonna in mV di `CAM pin` non è ancora tarata, perché nessun pin ha dato i ~0/~3100 attesi da un pin scollegato. Conta solo se un pin è tenuto o no.
+- **Nessun pin è tenuto:** tutti `-`, sia a camera spenta sia accesa. SIOD/SIOC fanno come prima: 0 a camera spenta, 1 accesa, per via dei pull-up.
+- **I due pin fermi sono spariti:** J3.14 dà 85/2250 mV e J3.21 423/2357 mV, valori distanti come quelli di un pin scollegato.
+- **Conclusione:** lato scheda i pin sono puliti e le tensioni ferme venivano dal modulo. Con il flat inserito i contatti toccano, perché a camera spenta diversi pin erano tenuti bassi. L'ipotesi del flat rovesciato regge.
+- **Taratura della colonna in mV:** un pin scollegato dà ~0,1-0,4 V dopo il pull-down e ~2,2-2,4 V dopo il pull-up (XCLK 0,2/3,1 V). Un pin tenuto dà due valori vicini.
+- **Regolatori, ancora da misurare:** col flat tolto si misurano in sicurezza, con `CAM on`, 2,8 V (U6) e 1,2 V (U7). Poi `CAM off`.
 
 **Rimedi possibili:** da scegliere dopo la prova di controllo e dopo aver identificato il modulo (sigla, foto, su quale faccia ha i contatti dorati).
 
