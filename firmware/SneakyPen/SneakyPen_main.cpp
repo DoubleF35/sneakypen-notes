@@ -1,4 +1,4 @@
-// SneakyPen firmware v0.2
+// SneakyPen firmware v0.4 (camera: foto + domanda a Gemini)
 // Menu a carosello con icone, tastiera mossa con l'IMU, Wi-Fi, note salvate sulla penna,
 // domande a Gemini. Grafica con U8g2 (animazione degli occhi e logo come nella versione "passo 1").
 // Un solo tasto: pressione breve = scegli, pressione lunga = indietro.
@@ -15,6 +15,7 @@
 #include <vector>
 #include <algorithm>
 #include "esp_sleep.h"
+#include "esp_camera.h"
 #include "config.h"
 #include "sneakypen_pins.h"
 
@@ -39,6 +40,7 @@ void activity() { lastActivity = millis(); }
 
 static const uint8_t icon_ask[] = {0x00, 0x00, 0xfc, 0x3f, 0x02, 0x40, 0xc1, 0x83, 0x61, 0x86, 0x01, 0x86, 0x01, 0x83, 0x81, 0x81, 0x81, 0x81, 0x01, 0x80, 0x81, 0x81, 0x02, 0x40, 0xf4, 0x3f, 0x18, 0x00, 0x08, 0x00, 0x00, 0x00};
 static const uint8_t icon_note[] = {0x00, 0x00, 0xfc, 0x07, 0x04, 0x0c, 0x04, 0x14, 0x04, 0x3c, 0xe4, 0x27, 0x04, 0x20, 0xe4, 0x2f, 0x04, 0x20, 0xe4, 0x2f, 0x04, 0x20, 0xe4, 0x21, 0x04, 0x20, 0xfc, 0x3f, 0x00, 0x00, 0x00, 0x00};
+static const uint8_t icon_cam[] = {0x00, 0x00, 0xe0, 0x07, 0x10, 0x08, 0xfe, 0x7f, 0x02, 0x40, 0xc2, 0x43, 0x22, 0x44, 0x12, 0x48, 0x92, 0x49, 0x12, 0x48, 0x22, 0x44, 0xc2, 0x43, 0x02, 0x40, 0xfe, 0x7f, 0x00, 0x00, 0x00, 0x00};
 static const uint8_t icon_wifi[] = {0x00, 0x00, 0x00, 0x00, 0xe0, 0x07, 0x18, 0x18, 0x04, 0x20, 0x02, 0x40, 0xc1, 0x83, 0x30, 0x0c, 0x08, 0x10, 0xc0, 0x03, 0x20, 0x04, 0x00, 0x00, 0x80, 0x01, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00};
 static const uint8_t icon_battery[] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x3f, 0x01, 0x20, 0x6d, 0xe3, 0x6d, 0x83, 0x6d, 0x83, 0x6d, 0xe3, 0x01, 0x20, 0xff, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 static const uint8_t icon_gear[] = {0xc0, 0x03, 0xc0, 0x03, 0x9c, 0x39, 0xfc, 0x3f, 0xfc, 0x3f, 0xf8, 0x1f, 0x3b, 0xdc, 0x3f, 0xfc, 0x3f, 0xfc, 0x3b, 0xdc, 0xf8, 0x1f, 0xfc, 0x3f, 0xfc, 0x3f, 0x9c, 0x39, 0xc0, 0x03, 0xc0, 0x03};
@@ -338,6 +340,8 @@ void wifiOff() {
   WiFi.mode(WIFI_OFF);
 }
 
+void camOff();
+
 void goSleep(const char* why = "A presto!") {
   busyStop();
   wifiOff();
@@ -353,7 +357,7 @@ void goSleep(const char* why = "A presto!") {
   }
   g.setPowerSave(1);
   if (imuOk) imuWrite(0x10, 0x00);          // IMU spenta
-  pinMode(CAM_PIN_EN_N, INPUT);             // camera spenta (pull-up)
+  camOff();                                 // camera spenta (pin in ingresso, pull-up su EN)
   while (digitalRead(BTN_PIN) == LOW) delay(10);
   delay(50);
   Serial.println("deep sleep");
@@ -809,6 +813,218 @@ void askFlow() {
   }
 }
 
+
+// =====================================================================================
+// Camera OV2640: anteprima sul display, scatto in JPEG, invio a Gemini
+// =====================================================================================
+bool camOn = false;
+
+static const int CAM_IO[] = {CAM_PIN_XCLK, CAM_PIN_SIOD, CAM_PIN_SIOC, CAM_PIN_D0, CAM_PIN_D1, CAM_PIN_D2, CAM_PIN_D3,
+                             CAM_PIN_D4, CAM_PIN_D5, CAM_PIN_D6, CAM_PIN_D7, CAM_PIN_VSYNC, CAM_PIN_HREF, CAM_PIN_PCLK};
+
+// spegne la camera: se i pin restassero pilotati, la camera si alimenterebbe da quelli
+void camOff() {
+  if (camOn) esp_camera_deinit();
+  camOn = false;
+  for (int p : CAM_IO) pinMode(p, INPUT);
+  pinMode(CAM_PIN_EN_N, INPUT);   // pull-up 100k: MOSFET spento
+}
+
+bool camStart(pixformat_t fmt, framesize_t size, int quality, int fbCount) {
+  camOff();
+  pinMode(CAM_PIN_EN_N, OUTPUT);
+  digitalWrite(CAM_PIN_EN_N, CAM_POWER_ON);
+  delay(CAM_POWERUP_MS);
+  camera_config_t c = {};
+  c.pin_pwdn = CAM_PIN_PWDN;   c.pin_reset = CAM_PIN_RESET; c.pin_xclk = CAM_PIN_XCLK;
+  c.pin_sccb_sda = CAM_PIN_SIOD; c.pin_sccb_scl = CAM_PIN_SIOC;
+  c.pin_d7 = CAM_PIN_D7; c.pin_d6 = CAM_PIN_D6; c.pin_d5 = CAM_PIN_D5; c.pin_d4 = CAM_PIN_D4;
+  c.pin_d3 = CAM_PIN_D3; c.pin_d2 = CAM_PIN_D2; c.pin_d1 = CAM_PIN_D1; c.pin_d0 = CAM_PIN_D0;
+  c.pin_vsync = CAM_PIN_VSYNC; c.pin_href = CAM_PIN_HREF; c.pin_pclk = CAM_PIN_PCLK;
+  c.xclk_freq_hz = CAM_XCLK_HZ;
+  c.ledc_timer = LEDC_TIMER_0;
+  c.ledc_channel = LEDC_CHANNEL_0;
+  c.pixel_format = fmt;
+  c.frame_size = size;
+  c.jpeg_quality = quality;
+  c.fb_count = fbCount;
+  c.fb_location = CAMERA_FB_IN_PSRAM;
+  c.grab_mode = fbCount > 1 ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
+  c.sccb_i2c_port = 1;          // la porta 0 e' quella di display e IMU
+  esp_err_t e = esp_camera_init(&c);
+  if (e != ESP_OK) {
+    Serial.printf("camera: init fallito 0x%x\n", e);
+    camOff();
+    return false;
+  }
+  camOn = true;
+  sensor_t* s = esp_camera_sensor_get();
+  if (s) {
+    s->set_vflip(s, CAM_VFLIP);
+    s->set_hmirror(s, CAM_HMIRROR);
+  }
+  return true;
+}
+
+// penna ferma? (serve a non fare foto mosse). Aspetta al massimo maxMs.
+bool waitStill(uint32_t maxMs) {
+  uint32_t t0 = millis(), stillSince = 0;
+  float prev[3] = {acc[0], acc[1], acc[2]};
+  while (millis() - t0 < maxMs) {
+    float gv[3];
+    if (imuOk && imuRead(gv)) {
+      float d = fabsf(gv[0] - prev[0]) + fabsf(gv[1] - prev[1]) + fabsf(gv[2] - prev[2]);
+      for (int i = 0; i < 3; i++) prev[i] = prev[i] * 0.6f + gv[i] * 0.4f;
+      if (d < 0.05f) { if (!stillSince) stillSince = millis(); if (millis() - stillSince > 250) return true; }
+      else stillSince = 0;
+    } else return true;
+    delay(10);
+  }
+  return false;
+}
+
+// anteprima in scala di grigi (QQVGA) disegnata col retino 4x4 in un riquadro 43x32
+void drawPreview(camera_fb_t* fb, int ox) {
+  static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  int w = fb->width, h = fb->height;
+  uint8_t lo = 255, hi = 0;
+  for (int i = 0; i < w * h; i += 7) { uint8_t v = fb->buf[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+  int range = max(16, hi - lo);
+  for (int y = 0; y < 32; y++) {
+    int sy = y * h / 32;
+    for (int x = 0; x < 43; x++) {
+      int sx = x * w / 43;
+      int v = (fb->buf[sy * w + sx] - lo) * 255 / range;
+      if (v > BAYER[y & 3][x & 3] * 16 + 8) g.drawPixel(ox + x, y);
+    }
+  }
+}
+
+// scatta una foto JPEG grande e la copia in PSRAM (la camera resta spenta dopo)
+uint8_t* camCapture(size_t& len) {
+  len = 0;
+  busyStart("Scatto", "tienila ferma");
+  if (!camStart(PIXFORMAT_JPEG, CAM_FRAME, CAM_JPEG_Q, 1)) { busyStop(); return nullptr; }
+  for (int i = 0; i < CAM_SKIP_FRAMES; i++) {     // i primi fotogrammi servono all'esposizione
+    camera_fb_t* f = esp_camera_fb_get();
+    if (f) esp_camera_fb_return(f);
+  }
+  waitStill(1200);
+  camera_fb_t* fb = esp_camera_fb_get();
+  uint8_t* out = nullptr;
+  if (fb && fb->format == PIXFORMAT_JPEG && fb->len > 0) {
+    out = (uint8_t*)ps_malloc(fb->len);
+    if (out) { memcpy(out, fb->buf, fb->len); len = fb->len; }
+    Serial.printf("foto: %ux%u, %u byte\n", fb->width, fb->height, (unsigned)fb->len);
+  } else Serial.println("foto: nessun fotogramma");
+  if (fb) esp_camera_fb_return(fb);
+  camOff();
+  busyStop();
+  activity();
+  return out;
+}
+
+// mirino: anteprima a sinistra, tasto = scatta, lungo = indietro. Ritorna la foto o nullptr.
+uint8_t* viewfinder(size_t& len) {
+  len = 0;
+  bool live = camStart(PIXFORMAT_GRAYSCALE, FRAMESIZE_QQVGA, 12, 2);
+  if (!live) { msg("Camera", "Camera non trovata:", "controlla il flat", "tasto per uscire"); return nullptr; }
+  for (;;) {
+    tick();
+    Ev e = btnPoll();
+    if (e == EV_LONG) { camOff(); return nullptr; }
+    if (e == EV_SHORT) break;
+    camera_fb_t* fb = esp_camera_fb_get();
+    g.clearBuffer();
+    if (fb) { drawPreview(fb, 0); esp_camera_fb_return(fb); }
+    g.drawVLine(44, 0, 32);
+    g.setFont(FONT_MED);
+    g.drawUTF8(50, 10, "Inquadra");
+    g.setFont(FONT_SMALL);
+    g.drawUTF8(50, 19, "il foglio");
+    g.drawUTF8(50, 30, "tasto = scatta");
+    float lp = longProgress();
+    if (lp > 0) g.drawHLine(46, 31, (int)(lp * 82));
+    g.sendBuffer();
+    activity();                    // col mirino aperto la penna non si addormenta
+  }
+  camOff();
+  uint8_t* jpg = camCapture(len);
+  if (!jpg) msg("Camera", "Foto non riuscita", "", "tasto per uscire");
+  return jpg;
+}
+
+// %-codifica per l'header X-Question
+String urlEncode(const String& s) {
+  String o; const char* hex = "0123456789ABCDEF";
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = s[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+    else { o += '%'; o += hex[c >> 4]; o += hex[c & 15]; }
+  }
+  return o;
+}
+
+int postPhoto(const uint8_t* jpg, size_t len, const String& q, String& out) {
+  WiFiClientSecure cli;
+  cli.setInsecure();
+  HTTPClient http;
+  http.setConnectTimeout(10000);
+  http.setTimeout(60000);
+  if (!http.begin(cli, WORKER_URL)) { out = "URL non valido"; return -1; }
+  http.addHeader("Content-Type", "image/jpeg");
+  http.addHeader("X-Pen-Token", PEN_TOKEN);
+  http.addHeader("X-Question", urlEncode(q));
+  int code = http.POST((uint8_t*)jpg, len);
+  if (code > 0) out = http.getString();
+  else out = HTTPClient::errorToString(code);
+  http.end();
+  Serial.printf("foto -> %d (%u byte inviati, %u di risposta)\n", code, (unsigned)len, out.length());
+  return code;
+}
+
+String draftPhotoQ;
+
+void photoFlow() {
+  for (;;) {
+    // domanda (facoltativa: OK a vuoto = "spiegami cosa c'e' nel foglio")
+    if (!keyboardInput("Domanda (o OK)", draftPhotoQ, MAX_TEXT_LEN)) return;
+    size_t len;
+    uint8_t* jpg = viewfinder(len);
+    if (!jpg) return;
+    if (!ensureWifi()) { free(jpg); wifiOff(); msg("Gemini", "Senza Wi-Fi non", "posso chiedere", "tasto per uscire"); return; }
+    busyStart("Guardo la foto", "chiedo a Gemini");
+    String ans;
+    int code = postPhoto(jpg, len, draftPhotoQ, ans);
+    free(jpg);
+    busyStop();
+    wifiOff();
+    activity();
+    if (code == 200) {
+      draftPhotoQ = "";
+      textView(ans);
+      if (!confirm("Altra foto?")) return;
+    } else {
+      msg("Errore " + String(code), ans.substring(0, 25), ans.substring(25, 50), "tasto per uscire");
+      return;
+    }
+  }
+}
+
+// base64 su seriale a righe da 76 caratteri (per scaricare una foto col cavo)
+void serialBase64(const uint8_t* d, size_t n) {
+  static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  char line[80]; int k = 0;
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t v = (uint32_t)d[i] << 16 | (i + 1 < n ? d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
+    line[k++] = T[(v >> 18) & 63]; line[k++] = T[(v >> 12) & 63];
+    line[k++] = i + 1 < n ? T[(v >> 6) & 63] : '=';
+    line[k++] = i + 2 < n ? T[v & 63] : '=';
+    if (k >= 76) { line[k] = 0; Serial.println(line); k = 0; }
+  }
+  if (k) { line[k] = 0; Serial.println(line); }
+}
+
 // =====================================================================================
 // Note (LittleFS, una per riga)
 // =====================================================================================
@@ -1015,7 +1231,7 @@ void infoScreen() {
 // =====================================================================================
 struct MenuEntry { const char* label; const uint8_t* icon; };
 static const MenuEntry MENU[] = {
-  {"Chiedi a Gemini", icon_ask}, {"Note", icon_note}, {"Wi-Fi", icon_wifi},
+  {"Chiedi a Gemini", icon_ask}, {"Foto e domanda", icon_cam}, {"Note", icon_note}, {"Wi-Fi", icon_wifi},
   {"Impostazioni", icon_gear}, {"Info", icon_battery}, {"Spegni", icon_power},
 };
 const int MENU_N = sizeof(MENU) / sizeof(MENU[0]);
@@ -1183,6 +1399,23 @@ void serialLine(String l) {
     activity();
     return;
   }
+  if (l == "SNAP") {                              // foto JPEG in base64: JPEG <byte>, righe, END
+    size_t len;
+    uint8_t* jpg = camCapture(len);
+    if (!jpg) { Serial.println("ERR camera"); return; }
+    Serial.printf("JPEG %u\n", (unsigned)len);
+    serialBase64(jpg, len);
+    free(jpg);
+    Serial.println("END");
+    return;
+  }
+  if (l == "CAM") {                               // la camera risponde? (accensione e riconoscimento)
+    bool ok = camStart(PIXFORMAT_JPEG, FRAMESIZE_SVGA, 12, 1);
+    sensor_t* s = ok ? esp_camera_sensor_get() : nullptr;
+    Serial.printf("camera %s, PID 0x%02x\n", ok ? "ok" : "NON trovata", s ? s->id.PID : 0);
+    camOff();
+    return;
+  }
   if (l == "WIFI" || l.startsWith("WIFI ")) {      // diagnosi: WIFI oppure WIFI 8 (potenza in dBm)
     wifiTxQdbm = l.length() > 5 ? (int)(l.substring(5).toFloat() * 4) : 0;
     WiFi.mode(WIFI_STA); wifiPower(); WiFi.disconnect();
@@ -1216,7 +1449,7 @@ void serialLine(String l) {
     Serial.printf("calibrazione: X=asse %d (%+d), Y=asse %d (%+d), soglia %.2f g\n", axX, sgX, axY, sgY, NAV_DEAD);
   } else if (c == 'b') { readPower(); Serial.printf("Vbat %.2f V, USB %d\n", vbat, usb); }
   else if (c == 'z') goSleep();
-  else if (c == 'h') Serial.println("i = IMU, t = inclinazione, c = taratura, b = batteria, z = deep sleep, NOTES / ADD / SET / DEL");
+  else if (c == 'h') Serial.println("i = IMU, t = inclinazione, c = taratura, b = batteria, z = deep sleep, NOTES / ADD / SET / DEL, WIFI, CAM, SNAP");
 }
 
 void serialCmd() {
@@ -1233,7 +1466,7 @@ void serialCmd() {
 // =====================================================================================
 void setup() {
   Serial.begin(115200);
-  pinMode(CAM_PIN_EN_N, INPUT);     // camera spenta
+  camOff();                         // camera spenta
   btnInit();
   Wire.begin(I2C_PIN_SDA, I2C_PIN_SCL);
   Wire.setClock(400000);
@@ -1268,10 +1501,11 @@ void loop() {
   first = false;
   switch (sel) {
     case 0: askFlow(); break;
-    case 1: notesMenu(); break;
-    case 2: wifiMenu(); break;
-    case 3: settingsMenu(); break;
-    case 4: infoScreen(); break;
-    case 5: goSleep(); break;
+    case 1: photoFlow(); break;
+    case 2: notesMenu(); break;
+    case 3: wifiMenu(); break;
+    case 4: settingsMenu(); break;
+    case 5: infoScreen(); break;
+    case 6: goSleep(); break;
   }
 }

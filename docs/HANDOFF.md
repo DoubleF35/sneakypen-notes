@@ -1,4 +1,4 @@
-# SneakyPen: stato del software e problemi aperti (03/12/2026)
+# SneakyPen: stato del software e problemi aperti (aggiornato al 10/12/2026, firmware v0.4)
 
 Documento di passaggio per lavorarci con Claude Code. Riassume cosa c'è, come si compila e cosa non funziona ancora.
 
@@ -20,11 +20,17 @@ Penna AI per studenti (anche DSA). Si scrive una domanda (in futuro si fotografa
 | Cartella | Cosa |
 |---|---|
 | `index.html` | Pagina note (GitHub Pages: https://federicofassio.it/sneakypen-notes/) |
-| `firmware/SneakyPen/` | Firmware v0.3 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
+| `firmware/SneakyPen/` | Firmware v0.4 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
 | `worker/` | Worker Cloudflare `sneakypen-ai` (Gemini + note dalla pagina web) |
 | `docs/` | Questo documento e le note hardware |
 
 Il vecchio firmware "passo 1" (U8g2 a moduli, con simulatore) sta nel repo privato `DoubleF35/sneakypen`. Grafica, icone e animazione degli occhi della v0.3 vengono da lì.
+
+## Caricare un binario già pronto (senza compilare)
+
+- `SneakyPen.ino.bin` all'indirizzo **0x10000**: aggiorna solo il programma, **tiene note, reti Wi-Fi e taratura**.
+- `SneakyPen.ino.merged.bin` all'indirizzo **0x0**: immagine completa da 4 MB, **cancella note, reti e taratura**.
+- Con esptool: `esptool --chip esp32s3 -p COM7 write-flash 0x10000 SneakyPen.ino.bin`. Dal browser: https://espressif.github.io/esptool-js/ (Connect, poi file e indirizzo).
 
 ## Compilare e caricare il firmware
 
@@ -41,13 +47,24 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 - Se l'upload dice che COM7 non esiste, la penna è in deep sleep (si addormenta dopo 3 minuti): premi il tasto.
 - Il codice sta in un `.cpp` e non nell'`.ino` perché i prototipi generati in automatico dall'IDE rompevano i tipi (AxisNav, Ev, Net).
 
-## Cosa fa il firmware v0.3
+## Novità della v0.4: camera
+
+- Voce di menu **Foto e domanda**: scrivi la domanda (facoltativa: OK a vuoto = "spiega quello che c'è nel foglio"), si apre il mirino, tasto = scatta, pressione lunga = indietro.
+- **Mirino:** OV2640 in scala di grigi QQVGA (160x120, 2 buffer, grab latest), disegnato in 43x32 px a sinistra del display con retino Bayer 4x4 e livelli automatici.
+- **Scatto:** la camera viene riavviata in JPEG `CAM_FRAME` (UXGA 1600x1200) qualità `CAM_JPEG_Q` (10). Scarta `CAM_SKIP_FRAMES` fotogrammi per l'esposizione, aspetta che la penna sia ferma (IMU, max 1,2 s), copia il JPEG in PSRAM e **spegne la camera prima di accendere il Wi-Fi**, così non tirano corrente insieme.
+- **Invio:** POST `image/jpeg` al worker `/ask`, domanda nell'header `X-Question` (URL-encoded), timeout 60 s.
+- **Accensione/spegnimento:** GPIO21 LOW, 50 ms, `esp_camera_init` con SCCB sulla porta I2C 1 (la 0 è di display e IMU). Allo spegnimento `esp_camera_deinit` e **tutti i pin della camera in ingresso**, altrimenti la camera si alimenta dai pin.
+- Impostazioni in `config.h`: `CAM_FRAME`, `CAM_JPEG_Q`, `CAM_XCLK_HZ`, `CAM_SKIP_FRAMES`, `CAM_VFLIP`, `CAM_HMIRROR`.
+- Comandi seriali nuovi: `CAM` (accende la camera e stampa il PID, l'OV2640 è 0x26) e `SNAP` (scatta e manda il JPEG in base64: `JPEG <byte>`, righe da 76 caratteri, `END`). Servono a provare camera, messa a fuoco e inquadratura anche senza Wi-Fi.
+- Compilata il 10/12 con arduino-cli 1.4.1 e core esp32 3.3.7: 1.230.251 byte (39%), RAM globale 60 KB. **Non ancora provata sulla penna.**
+
+## Cosa fa il firmware (dalla v0.3)
 
 - **Grafica (U8g2):** all'avvio occhi furtivi, poi la penna scrive "SneakyPen". Menu a carosello con icone 16x16. Barra di stato con batteria, USB e Wi-Fi. Durante le attese gli occhi si guardano intorno (task FreeRTOS separato), allo spegnimento si chiudono.
 - **Comandi:** tasto breve = scegli, tasto lungo (600 ms) = indietro. La barra sotto il titolo si riempie mentre tieni premuto.
 - **Movimento a scatti:** un'inclinazione oltre ~15° (0,25 g rispetto alla posizione di partenza, tenuta 120 ms) fa un passo. Per il passo dopo bisogna tornare dritti. Il riferimento segue piano la mano quando la penna è quasi dritta. Parametri in `config.h`: `NAV_DEAD`, `NAV_HOLD_MS`, `IMU_ALPHA`.
 - **Taratura:** al primo avvio, in 3 passi (posizione di lettura, inclina a destra, inclina in giù). Si salva in NVS e si rifà da Impostazioni.
-- **Menu:** Chiedi a Gemini, Note, Wi-Fi, Impostazioni, Info, Spegni.
+- **Menu:** Chiedi a Gemini, Foto e domanda, Note, Wi-Fi, Impostazioni, Info, Spegni.
 - **Tastiera:** 3 righe x 16 tasti da 8x8 px nella parte bassa. Pagine minuscole, maiuscole e simboli con le accentate; tasti spazio, cancella e OK.
 - **Wi-Fi:** fino a 4 reti in NVS. Al primo avvio salva `DEFAULT_WIFI_SSID` da `secrets.h`. Il Wi-Fi si accende solo quando serve.
 - **Gemini:** POST text/plain al worker `/ask` con l'header `X-Pen-Token`. La risposta si scorre e non viene salvata.
@@ -58,9 +75,11 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 | Comando | Risposta |
 |---|---|
-| `HELLO` | `SNEAKYPEN 0.3` |
+| `HELLO` | `SNEAKYPEN 0.4` |
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
+| `CAM` | accende la camera, stampa `camera ok, PID 0x26` (o `NON trovata`) e la rispegne |
+| `SNAP` | scatta in UXGA e stampa `JPEG <byte>`, il JPEG in base64 a righe, `END` |
 | `WIFI` oppure `WIFI 8.5` | scansione delle reti con RSSI, prova a connettersi alle reti salvate (eventualmente con potenza TX ridotta), stampa stato, motivo della disconnessione e RSSI, poi `END` |
 | `i` / `t` / `c` / `b` / `z` / `h` | IMU grezza / inclinazione / taratura / batteria / deep sleep / aiuto |
 
@@ -107,6 +126,7 @@ con WIFI 8.5:  motivo 4      con WIFI 15:  motivo 2
 ### 3. Da fare
 
 - Provare la pagina note via cavo e via Wi-Fi (quando il Wi-Fi funzionerà).
-- Foto + domanda con la camera, quando sarà montata (il worker accetta già image/jpeg).
+- Provare la camera sulla penna: `CAM`, poi `SNAP` (salvare il JPEG e controllare fuoco a ~20 cm, orientamento con `CAM_VFLIP`/`CAM_HMIRROR`, leggibilità del testo), poi il flusso completo Foto e domanda.
+- Se al momento dello scatto o dell'invio compare BROWNOUT nel reset reason, il 3,3 V cala: controllare C29/bulk e i tempi di accensione.
 - HTTPS con `setInsecure()`: per il prodotto va verificato il certificato (bundle CA).
 - Centratura del buco del display nella scocca: c'era uno sketch di test con punti, cornice e righello (`Downloads\SneakyPen_S3\firmware\sneakypen_dots` sul PC).

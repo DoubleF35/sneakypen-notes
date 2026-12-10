@@ -17,6 +17,9 @@
 #define CAM_PIN_HREF     47
 #define CAM_PIN_PCLK     13
 #define CAM_PIN_EN_N     21   // LOW = camera accesa, pull-up 100k = spenta
+#define CAM_POWER_ON     LOW
+#define CAM_POWER_OFF    HIGH
+#define CAM_POWERUP_MS   50   // attesa dopo l'accensione prima di esp_camera_init()
 #define I2C_PIN_SDA      5
 #define I2C_PIN_SCL      6
 #define OLED_I2C_ADDR    0x3C
