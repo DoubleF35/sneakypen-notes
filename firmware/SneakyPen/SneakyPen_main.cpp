@@ -1,4 +1,4 @@
-// SneakyPen firmware v0.5.0 (comandi col tasto: clic avanti, doppio clic OK, lungo indietro; camera; Wi-Fi a 5 dBm)
+// SneakyPen firmware v0.5.1 (menu col tasto: clic avanti, doppio clic OK, lungo indietro; tastiera con inclinazione; camera; Wi-Fi a 5 dBm)
 // Menu a carosello con icone, tastiera mossa con l'IMU, Wi-Fi, note salvate sulla penna,
 // domande a Gemini. Grafica con U8g2 (animazione degli occhi e logo come nella versione "passo 1").
 // Un solo tasto: pressione breve = scegli, pressione lunga = indietro.
@@ -245,6 +245,7 @@ enum Ev { EV_NONE, EV_SHORT, EV_LONG, EV_DOUBLE };
 bool btnStable = false, btnLastRaw = false, btnLongFired = false, btnIgnore = false;
 uint32_t btnChange = 0, btnPress = 0;
 uint32_t btnClickAt = 0;   // rilascio del primo clic in attesa del secondo (0 = nessuno)
+bool btnDoubleOn = true;   // false nella tastiera: il clic arriva subito, senza aspettare un secondo clic
 
 void btnInit() {
   pinMode(BTN_PIN, INPUT);
@@ -263,6 +264,7 @@ Ev btnPoll() {
       if (btnIgnore) { btnIgnore = false; return EV_NONE; }
       if (!btnLongFired) {
         activity();
+        if (!btnDoubleOn) { btnClickAt = 0; return EV_SHORT; }
         if (btnClickAt) { btnClickAt = 0; return EV_DOUBLE; }   // secondo clic in tempo
         btnClickAt = now ? now : 1;
       }
@@ -599,15 +601,26 @@ bool keyboardInput(const String& title, String& txt, size_t maxLen) {
   float cx = 0, cy = 0;
   bool snapX = false;   // il cursore ha fatto il giro della riga: salta invece di scivolare
   uint32_t last = millis(), tType = 0;
+  // nella tastiera ci si muove inclinando la penna (piu' veloce del solo tasto): clic = scrive, lungo = indietro
+  navReset();
+  btnDoubleOn = false;
+  struct DoubleBack { ~DoubleBack() { btnDoubleOn = true; } } restoreDouble;   // all'uscita torna il doppio clic
   for (;;) {
     tick();
+    int dx = navXRep(), dy = navY();
+    if (dx) {
+      int nk = kx + dx;
+      if (nk < 0 || nk >= KC) {
+        if (nvX.repeating) nk = kx;   // passo ripetuto: si ferma in fondo alla riga
+        else snapX = true;            // passo singolo: fa il giro e ricomincia dall'altra parte
+      }
+      kx = (nk + KC) % KC;
+    }
+    if (dy) ky = (ky + dy + KR) % KR;
     const char* const* tbl = page == 0 ? KB_LO : page == 1 ? KB_UP : KB_SY;
     Ev e = btnPoll();
     if (e == EV_LONG) return false;            // lungo: indietro
-    if (e == EV_SHORT) {                        // clic: tasto dopo; a fine riga si va a capo, dall'ultimo al primo
-      if (++kx >= KC) { kx = 0; ky = (ky + 1) % KR; snapX = true; }
-    }
-    if (e == EV_DOUBLE) {                       // doppio clic: scrive il tasto
+    if (e == EV_SHORT) {                        // clic: scrive il tasto
       const char* k = tbl[ky * KC + kx];
       switch (k[0]) {
         case 1: page = page == 1 ? 0 : 1; break;
@@ -1299,10 +1312,10 @@ void rotateDisplay() {
 void settingsMenu() {
   int sel = 0;
   for (;;) {
-    // la taratura dell'inclinazione non c'e' piu': ci si muove col tasto
-    sel = listSelect("Impostazioni", {"Ruota display"}, sel);
+    sel = listSelect("Impostazioni", {"Taratura movimento", "Ruota display"}, sel);
     if (sel < 0) return;
-    rotateDisplay();
+    if (sel == 0) calibrate();   // l'inclinazione serve alla tastiera
+    else rotateDisplay();
   }
 }
 
@@ -2267,7 +2280,7 @@ void setup() {
   Serial.printf("SneakyPen v%s, reset %s, Vbat %.2f, USB %d\n", FW_VERSION, resetName(esp_reset_reason()), vbat, usb);
   bootAnim();
   for (int i = 0; i < 20; i++) { imuUpdate(); delay(10); }
-  (void)cal;                        // la taratura dell'inclinazione non serve piu': ci si muove col tasto
+  if (!cal) calibrate();            // l'inclinazione serve alla tastiera
 }
 
 void loop() {
