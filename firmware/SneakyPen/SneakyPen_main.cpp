@@ -1,4 +1,4 @@
-// SneakyPen firmware v0.4.2 (camera: foto + domanda a Gemini; Wi-Fi a 5 dBm)
+// SneakyPen firmware v0.5.0 (comandi col tasto: clic avanti, doppio clic OK, lungo indietro; camera; Wi-Fi a 5 dBm)
 // Menu a carosello con icone, tastiera mossa con l'IMU, Wi-Fi, note salvate sulla penna,
 // domande a Gemini. Grafica con U8g2 (animazione degli occhi e logo come nella versione "passo 1").
 // Un solo tasto: pressione breve = scegli, pressione lunga = indietro.
@@ -239,9 +239,12 @@ void imuUpdate() {
 // =====================================================================================
 // Tasto
 // =====================================================================================
-enum Ev { EV_NONE, EV_SHORT, EV_LONG };
+// Comandi col tasto: EV_SHORT = clic (avanti), EV_DOUBLE = doppio clic veloce (OK), EV_LONG = lungo (indietro).
+// Il clic singolo arriva BTN_DOUBLE_MS dopo il rilascio, perche' bisogna vedere se ne arriva un secondo.
+enum Ev { EV_NONE, EV_SHORT, EV_LONG, EV_DOUBLE };
 bool btnStable = false, btnLastRaw = false, btnLongFired = false, btnIgnore = false;
 uint32_t btnChange = 0, btnPress = 0;
+uint32_t btnClickAt = 0;   // rilascio del primo clic in attesa del secondo (0 = nessuno)
 
 void btnInit() {
   pinMode(BTN_PIN, INPUT);
@@ -258,12 +261,18 @@ Ev btnPoll() {
     if (btnStable) { btnPress = now; btnLongFired = false; }
     else {
       if (btnIgnore) { btnIgnore = false; return EV_NONE; }
-      if (!btnLongFired) { activity(); return EV_SHORT; }
+      if (!btnLongFired) {
+        activity();
+        if (btnClickAt) { btnClickAt = 0; return EV_DOUBLE; }   // secondo clic in tempo
+        btnClickAt = now ? now : 1;
+      }
     }
   }
   if (btnStable && !btnLongFired && !btnIgnore && now - btnPress > BTN_LONG_MS) {
-    btnLongFired = true; activity(); return EV_LONG;
+    btnLongFired = true; btnClickAt = 0; activity(); return EV_LONG;
   }
+  // clic singolo: nessun secondo clic entro BTN_DOUBLE_MS (e il tasto non e' di nuovo giu')
+  if (btnClickAt && !btnStable && now - btnClickAt > BTN_DOUBLE_MS) { btnClickAt = 0; return EV_SHORT; }
   return EV_NONE;
 }
 // avanzamento 0..1 della pressione lunga (per la barra che si riempie)
@@ -446,15 +455,13 @@ int listSelect(const String& title, const std::vector<String>& items, int sel = 
   float barY = 10 + (sel - top) * 11;
   uint32_t last = millis();
   uint32_t w0 = watch ? *watch : 0;
-  navReset();
   for (;;) {
     tick();
     if (watch && *watch != w0) { listSel = sel; return -2; }
-    int d = navAny();
-    if (d) sel = (sel + d + n) % n;
     Ev e = btnPoll();
-    if (e == EV_SHORT) return sel;
-    if (e == EV_LONG) return -1;
+    if (e == EV_SHORT) sel = (sel + 1) % n;   // clic: voce dopo (dall'ultima torna alla prima)
+    if (e == EV_DOUBLE) return sel;           // doppio clic: OK
+    if (e == EV_LONG) return -1;              // lungo: indietro
     if (frameDue()) {
       if (sel < top) top = sel;
       if (sel > top + 1) top = sel - 1;
@@ -510,20 +517,17 @@ void wrapLines(const String& s, std::vector<String>& lines, int width) {
   if (lines.empty()) lines.push_back("");
 }
 
-// lettore di testo: inclina per scorrere, tasto = pagina dopo (alla fine esce), lungo = esci
+// lettore di testo: clic = pagina dopo (alla fine esce), doppio clic o lungo = esci
 void textView(const String& utf8) {
   std::vector<String> lines;
   wrapLines(utf8, lines, 25);
   int n = lines.size(), top = 0, maxTop = max(0, n - 4);
   float y = 0;
   uint32_t last = millis();
-  navReset();
   for (;;) {
     tick();
-    int d = navAny();
-    if (d) top = constrain(top + d, 0, maxTop);
     Ev e = btnPoll();
-    if (e == EV_LONG) return;
+    if (e == EV_LONG || e == EV_DOUBLE) return;
     if (e == EV_SHORT) {
       if (top >= maxTop) return;
       top = min(top + 4, maxTop);
@@ -595,23 +599,15 @@ bool keyboardInput(const String& title, String& txt, size_t maxLen) {
   float cx = 0, cy = 0;
   bool snapX = false;   // il cursore ha fatto il giro della riga: salta invece di scivolare
   uint32_t last = millis(), tType = 0;
-  navReset();
   for (;;) {
     tick();
-    int dx = navXRep(), dy = navY();
-    if (dx) {
-      int nk = kx + dx;
-      if (nk < 0 || nk >= KC) {
-        if (nvX.repeating) nk = kx;   // passo ripetuto: si ferma in fondo alla riga
-        else snapX = true;            // passo singolo: fa il giro e ricomincia dall'altra parte
-      }
-      kx = (nk + KC) % KC;
-    }
-    if (dy) ky = (ky + dy + KR) % KR;
     const char* const* tbl = page == 0 ? KB_LO : page == 1 ? KB_UP : KB_SY;
     Ev e = btnPoll();
-    if (e == EV_LONG) return false;
-    if (e == EV_SHORT) {
+    if (e == EV_LONG) return false;            // lungo: indietro
+    if (e == EV_SHORT) {                        // clic: tasto dopo; a fine riga si va a capo, dall'ultimo al primo
+      if (++kx >= KC) { kx = 0; ky = (ky + 1) % KR; snapX = true; }
+    }
+    if (e == EV_DOUBLE) {                       // doppio clic: scrive il tasto
       const char* k = tbl[ky * KC + kx];
       switch (k[0]) {
         case 1: page = page == 1 ? 0 : 1; break;
@@ -828,7 +824,7 @@ void wifiMenu() {
       if (nets.empty()) { msg("Wi-Fi", "Nessuna rete salvata", "", "tasto per uscire"); continue; }
       std::vector<String> items;
       for (auto& n : nets) items.push_back(n.ssid);
-      int i = listSelect("Tasto = elimina", items);
+      int i = listSelect("2 clic = elimina", items);
       if (i >= 0 && confirm("Elimino " + nets[i].ssid + "?")) { nets.erase(nets.begin() + i); saveNets(nets); }
     } else {
       if (ensureWifi()) {
@@ -1030,7 +1026,7 @@ uint8_t* viewfinder(size_t& len) {
     tick();
     Ev e = btnPoll();
     if (e == EV_LONG) { camOff(); return nullptr; }
-    if (e == EV_SHORT) break;
+    if (e == EV_SHORT || e == EV_DOUBLE) break;   // clic o doppio clic: scatta
     camera_fb_t* fb = esp_camera_fb_get();
     g.clearBuffer();
     if (fb) { drawPreview(fb, 0); esp_camera_fb_return(fb); }
@@ -1243,7 +1239,7 @@ void loadImuCal() {
 void calibStep(const String& title, const String& l1, const String& l2, float out[3]) {
   for (;;) {
     tick();
-    if (btnPoll() == EV_SHORT) break;
+    { Ev e = btnPoll(); if (e == EV_SHORT || e == EV_DOUBLE) break; }
     if (frameDue()) {
       g.clearBuffer();
       statusBar(title);
@@ -1303,10 +1299,10 @@ void rotateDisplay() {
 void settingsMenu() {
   int sel = 0;
   for (;;) {
-    sel = listSelect("Impostazioni", {"Taratura movimento", "Ruota display"}, sel);
+    // la taratura dell'inclinazione non c'e' piu': ci si muove col tasto
+    sel = listSelect("Impostazioni", {"Ruota display"}, sel);
     if (sel < 0) return;
-    if (sel == 0) calibrate();
-    else rotateDisplay();
+    rotateDisplay();
   }
 }
 
@@ -1349,17 +1345,14 @@ int mainMenu(int sel, bool slideIn) {
   float pos = sel;
   int bump = 0; uint32_t bumpAt = 0;
   uint32_t last = millis(), t0 = millis();
-  navReset();
   for (;;) {
     tick();
-    int d = navAny();
-    if (d) {
-      int ns = sel + d;
-      if (ns < 0 || ns >= MENU_N) { bump = d; bumpAt = millis(); }   // rimbalzo ai bordi
-      else sel = ns;
-    }
     Ev e = btnPoll();
-    if (e == EV_SHORT) {
+    if (e == EV_SHORT) {                             // clic: voce a destra; dall'ultima si torna alla prima
+      sel = (sel + 1) % MENU_N;
+      if (sel == 0) pos = -1;                        // il carosello entra da destra invece di tornare indietro
+    }
+    if (e == EV_DOUBLE) {                            // doppio clic: apre la voce
       uint32_t tp = millis();                        // lampo della voce scelta
       while (millis() - tp < 120) {
         g.clearBuffer(); statusBar("SneakyPen"); drawMenuItem(sel, 0, true); g.sendBuffer(); delay(20);
@@ -1380,8 +1373,7 @@ int mainMenu(int sel, bool slideIn) {
         if (rel <= -1 || rel >= 1) continue;
         drawMenuItem(i, (int)lroundf(rel * W) + b, false);
       }
-      if (sel > 0) drawArrowLeft(1, 17);
-      if (sel < MENU_N - 1) drawArrowRight(W - 4, 17);
+      drawArrowRight(W - 4, 17);                     // col tasto si va solo a destra (e si fa il giro)
       int x0 = W / 2 - (MENU_N - 1) * 5 / 2;
       for (int i = 0; i < MENU_N; i++) {
         if (i == sel) g.drawBox(x0 + i * 5 - 1, 30, 4, 2);
@@ -1447,7 +1439,7 @@ void bootAnim() {
   for (;;) {
     uint32_t t = millis() - t0;
     if (t > 1600) break;
-    if (btnPoll() == EV_SHORT) break;   // un click salta l'animazione
+    { Ev e = btnPoll(); if (e == EV_SHORT || e == EV_DOUBLE) break; }   // un clic salta l'animazione
     g.clearBuffer(); drawBoot(t); g.sendBuffer();
     delay(15);
   }
@@ -2275,7 +2267,7 @@ void setup() {
   Serial.printf("SneakyPen v%s, reset %s, Vbat %.2f, USB %d\n", FW_VERSION, resetName(esp_reset_reason()), vbat, usb);
   bootAnim();
   for (int i = 0; i < 20; i++) { imuUpdate(); delay(10); }
-  if (!cal) calibrate();
+  (void)cal;                        // la taratura dell'inclinazione non serve piu': ci si muove col tasto
 }
 
 void loop() {

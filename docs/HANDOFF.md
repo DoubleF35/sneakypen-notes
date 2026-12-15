@@ -1,4 +1,4 @@
-# SneakyPen: stato del software e problemi aperti (aggiornato al 15/12/2026, firmware v0.4.2)
+# SneakyPen: stato del software e problemi aperti (aggiornato al 15/12/2026, firmware v0.5.0)
 
 Documento di passaggio per lavorarci con Claude Code. Riassume cosa c'è, come si compila e cosa non funziona ancora.
 
@@ -20,7 +20,7 @@ Penna AI per studenti (anche DSA). Si scrive una domanda oppure si fotografa il 
 | Cartella | Cosa |
 |---|---|
 | `index.html` | Pagina note (GitHub Pages: https://federicofassio.it/sneakypen-notes/) |
-| `firmware/SneakyPen/` | Firmware v0.4.2 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
+| `firmware/SneakyPen/` | Firmware v0.5.0 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
 | `worker/` | Worker Cloudflare `sneakypen-ai` (Gemini + note dalla pagina web) |
 | `docs/` | Questo documento e le note hardware |
 
@@ -53,6 +53,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 - **v0.3.2-0.3.5** (03/12): Wi-Fi a 5 dBm (vedi "Problema 1"), note sincronizzate col cavo, tastiera con passo ripetuto, comandi di diagnosi.
 - **v0.4.1** (10/12): le due cose insieme, più il comando seriale `FOTO` per provare foto e Gemini dal cavo.
 - **v0.4.2** (15/12): la voce di menu diventa **Foto a Gemini**: niente domanda da scrivere, si scatta e Gemini risponde a quello che vede (il worker, con `X-Question` vuoto, spiega o risolve quello che c'è nel foglio). La rete Wi-Fi di fabbrica si salva solo se `DEFAULT_WIFI_SSID` non è vuoto, così si può dare un binario senza la propria rete. Comandi diagnostici `CAM pin`, `CAM on/off`, `CAM xclk= t=`.
+- **v0.5.0** (15/12): ci si muove solo col tasto, l'inclinazione non serve più. Clic = avanti (menu, liste e tastiera; dall'ultima voce si torna alla prima), doppio clic entro 300 ms (`BTN_DOUBLE_MS`) = OK, pressione lunga = indietro. Il clic singolo arriva 300 ms dopo il rilascio (si aspetta un eventuale secondo clic). Nella tastiera il clic va al tasto dopo e a fine riga va a capo; il doppio clic scrive il tasto. Tolta la taratura (all'avvio e in Impostazioni). Caricata sulla penna (HELLO 0.5.0, nessun brownout); **i comandi col tasto non sono ancora stati provati a mano**.
 
 ## Novità della v0.4: camera
 
@@ -70,6 +71,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 - **Grafica (U8g2):** all'avvio occhi furtivi, poi la penna scrive "SneakyPen". Menu a carosello con icone 16x16. Barra di stato con batteria, USB e Wi-Fi. Durante le attese gli occhi si guardano intorno (task FreeRTOS separato), allo spegnimento si chiudono.
 - **Comandi:** tasto breve = scegli, tasto lungo (600 ms) = indietro. La barra sotto il titolo si riempie mentre tieni premuto.
+- **Fino alla 0.4.2 (dalla 0.5.0 ci si muove col tasto):**
 - **Movimento a scatti:** un'inclinazione oltre ~15° (0,25 g rispetto alla posizione di partenza, tenuta 120 ms) fa un passo. Per il passo dopo bisogna tornare dritti. Il riferimento segue piano la mano quando la penna è quasi dritta. Parametri in `config.h`: `NAV_DEAD`, `NAV_FAR` e `NAV_REPEAT_MS` (solo tastiera, vedi sotto), `NAV_HOLD_MS`, `IMU_ALPHA`.
 - **Taratura:** al primo avvio, in 3 passi (posizione di lettura, inclina a destra, inclina in giù). Si salva in NVS e si rifà da Impostazioni.
 - **Menu:** Chiedi a Gemini, Foto a Gemini, Note, Wi-Fi, Impostazioni, Info, Spegni.
@@ -90,7 +92,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 | Comando | Risposta |
 |---|---|
-| `HELLO` | `SNEAKYPEN 0.4.2` |
+| `HELLO` | `SNEAKYPEN 0.5.0` |
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
 | `CAM [xclk=10] [t=500]` | accende la camera, stampa `camera ok, PID 0x26` e la rispegne. Se non la trova fa la diagnosi: livelli di SIOD/SIOC a camera spenta e accesa, attività di VSYNC/HREF/PCLK/D7, scansione del bus SCCB e registri di identificazione di chi risponde. `xclk` (MHz) e `t` (ms dopo l'accensione) valgono solo per la diagnosi. Finisce con `END` |
