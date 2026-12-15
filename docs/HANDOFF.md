@@ -1,4 +1,4 @@
-# SneakyPen: stato del software e problemi aperti (aggiornato al 15/12/2026, firmware v0.5.1)
+# SneakyPen: stato del software e problemi aperti (aggiornato al 15/12/2026, firmware v0.6.0)
 
 Documento di passaggio per lavorarci con Claude Code. Riassume cosa c'è, come si compila e cosa non funziona ancora.
 
@@ -20,7 +20,7 @@ Penna AI per studenti (anche DSA). Si scrive una domanda oppure si fotografa il 
 | Cartella | Cosa |
 |---|---|
 | `index.html` | Pagina note (GitHub Pages: https://federicofassio.it/sneakypen-notes/) |
-| `firmware/SneakyPen/` | Firmware v0.5.1 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
+| `firmware/SneakyPen/` | Firmware v0.6.0 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
 | `worker/` | Worker Cloudflare `sneakypen-ai` (Gemini + note dalla pagina web) |
 | `docs/` | Questo documento e le note hardware |
 
@@ -55,6 +55,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 - **v0.4.2** (15/12): la voce di menu diventa **Foto a Gemini**: niente domanda da scrivere, si scatta e Gemini risponde a quello che vede (il worker, con `X-Question` vuoto, spiega o risolve quello che c'è nel foglio). La rete Wi-Fi di fabbrica si salva solo se `DEFAULT_WIFI_SSID` non è vuoto, così si può dare un binario senza la propria rete. Comandi diagnostici `CAM pin`, `CAM on/off`, `CAM xclk= t=`.
 - **v0.5.0** (15/12): ci si muove solo col tasto, l'inclinazione non serve più. Clic = avanti (menu, liste e tastiera; dall'ultima voce si torna alla prima), doppio clic entro 300 ms (`BTN_DOUBLE_MS`) = OK, pressione lunga = indietro. Il clic singolo arriva 300 ms dopo il rilascio (si aspetta un eventuale secondo clic). Nella tastiera il clic va al tasto dopo e a fine riga va a capo; il doppio clic scrive il tasto. Tolta la taratura (all'avvio e in Impostazioni). Provata a mano da Federico il 15/12: funziona e il doppio clic va bene, ma per scrivere col solo tasto è troppo lento.
 - **v0.5.1** (15/12): nella tastiera torna l'inclinazione (come fino alla 0.4.2): ci si muove inclinando, clic = scrive il tasto (subito, senza aspettare il doppio clic), lungo = indietro. Torna la taratura (al primo avvio e in Impostazioni). Menu e liste restano col tasto. Caricata sulla penna (HELLO 0.5.1, taratura salvata ancora presente, nessun brownout); la tastiera non è ancora stata provata a mano.
+- **v0.6.0** (15/12): formule disegnate sul display. Le richieste a Gemini (testo e foto) mandano `X-Math: 1`; il worker allora chiede i passaggi e mette ogni formula da sola su una riga `$$...$$` in LaTeX. Il lettore di testo disegna queste righe con un piccolo motore LaTeX in `SneakyPen_main.cpp` (`TexParser`, `mLayout`, `mDraw`): `\frac`, `\sqrt` (anche `[n]`), `^`, `_`, parentesi tonde e `\left`/`\right` che crescono col contenuto, `\boxed`, `\text`, funzioni (`\sin`, `\log`...), lettere greche e simboli (≤ ≥ ≠ ≈ ∞ → ⇒ ± · × ÷ ∫ ∂ °) disegnati a pixel. Font 5x7, esponenti e frazioni dentro frazioni 4x6. Una formula più larga del display scorre da sola avanti e indietro. Le primitive di disegno sono tagliate a mano (`mLine`, `mHLine`...): quelle di u8g2 hanno coordinate a 8 bit e con valori negativi le linee oblique facevano il giro. Nuovo comando seriale `TEX`. Provato sulla penna: `TEX` con formula quadratica, frazioni annidate, `\boxed`, integrale, radice cubica; worker con `X-Math` provato dal PC (passaggi con formule per la matematica, solo testo per le altre domande). **Non ancora provato a mano**: una domanda di matematica dal menu della penna (la penna era scollegata dal PC quando il worker era pronto).
 
 ## Novità della v0.4: camera
 
@@ -93,13 +94,14 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 | Comando | Risposta |
 |---|---|
-| `HELLO` | `SNEAKYPEN 0.5.1` |
+| `HELLO` | `SNEAKYPEN 0.6.0` |
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
 | `CAM [xclk=10] [t=500]` | accende la camera, stampa `camera ok, PID 0x26` e la rispegne. Se non la trova fa la diagnosi: livelli di SIOD/SIOC a camera spenta e accesa, attività di VSYNC/HREF/PCLK/D7, scansione del bus SCCB e registri di identificazione di chi risponde. `xclk` (MHz) e `t` (ms dopo l'accensione) valgono solo per la diagnosi. Finisce con `END` |
 | `CAM on` / `CAM off` | tiene la camera accesa con XCLK, per misurare col tester CAM_3V3, 2,8 V (U6) e 1,2 V (U7); `CAM off` la spegne. Mai con il modulo del 10/12 inserito (vedi "Problema 3") |
 | `CAM pin` | il flat tocca? Legge ogni pin della camera col pull-up e col pull-down, a camera spenta e accesa: `-` = nessuno tiene il pin, `0`/`1` = tenuto basso/alto. Va confrontato con il flat tolto. Finisce con `END` |
 | `SNAP` | scatta in UXGA e stampa `JPEG <byte>`, il JPEG in base64 a righe, `END` |
+| `TEX testo;;$$formula$$` | disegna testo e formule come il lettore (`;;` = a capo) e stampa i pixel del display come `#` e `.`, una pagina da 32 righe alla volta. Serve a provare le formule senza Gemini |
 | `FOTO [domanda]` | come Foto a Gemini ma senza mirino (dal cavo si può aggiungere una domanda): scatta, si connette, manda la foto al worker e stampa byte, tempi, codice HTTP e la risposta di Gemini, poi `END`. Senza domanda Gemini spiega quello che vede |
 | `NET` oppure `NET p=7 n=5` | prova completa come la usa la penna: si connette alle reti salvate (potenza di `config.h`, oppure `p=` in dBm solo per la prova) e fa GET HTTPS al worker su `/inbox?peek=1`, che non svuota le note. Stampa tempi, RSSI, codice HTTP e byte, mai il contenuto. Finisce con `RIASSUNTO NET: Wi-Fi x/n, HTTPS 200 x/n` e `END` |
 | `WIFI [opzioni]` | diagnosi: scansione dettagliata (BSSID, canale, auth, cifratura, phy, paese), poi tentativi di connessione con tutti gli eventi, i motivi e la potenza letta dal driver. Opzioni: `p=8.5` (dBm), `ch=9`, `bssid`, `min=wpa`, `pmf=off\|cap\|req`, `ps=0\|1\|2`, `proto=b\|bg\|bgn`, `no11b`, `bw=20\|40`, `cc` (paese IT fisso), `all`, `n=3`, `t=12`, `log=0..3`, `cal`, `ssid=NOME`. Finisce con `RIASSUNTO` e `END` |
@@ -114,7 +116,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 - URL: https://sneakypen-ai.fedefas-210.workers.dev (account Cloudflare di Federico, deploy con `npx wrangler deploy` dalla cartella `worker`).
 - Segreti: `GEMINI_API_KEY` (chiave gratuita di Federico) e `PEN_TOKEN` (deve essere uguale a quello in `secrets.h`).
-- `POST /ask`: domanda in text/plain, oppure image/jpeg con la domanda nell'header `X-Question` (Foto a Gemini la manda vuota). Risponde in testo semplice già pulito per il display.
+- `POST /ask`: domanda in text/plain, oppure image/jpeg con la domanda nell'header `X-Question` (Foto a Gemini la manda vuota). Con `X-Math: 1` (firmware 0.6.0 e dopo) usa il prompt `SYSTEM_MATH`: per la matematica passaggi con ogni formula su una riga `$$...$$`, e `cleanMath()` normalizza le formule e rende testo semplice quelle dentro le frasi. Senza l'header (firmware vecchi) risponde come prima. Risponde in testo semplice già pulito per il display.
 - Modelli: principale `gemini-3.5-flash-lite` (2-9 s), riserva `gemini-3.6-flash`. Il 03/12 il 3.6 sul piano gratuito andava in 503 o timeout. Timeout di 15 s per modello. L'header `X-Debug` dice quale modello ha risposto e in quanto tempo.
 - `/inbox` (KV `NOTES`): `POST` aggiunge una nota in attesa, `GET` le consegna alla penna e svuota, `GET ?peek=1` le mostra senza svuotare, `DELETE` svuota. CORS aperto, protetto dal token.
 

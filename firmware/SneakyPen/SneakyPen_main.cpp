@@ -1,4 +1,4 @@
-// SneakyPen firmware v0.5.1 (menu col tasto: clic avanti, doppio clic OK, lungo indietro; tastiera con inclinazione; camera; Wi-Fi a 5 dBm)
+// SneakyPen firmware v0.6.0 (formule LaTeX sul display; menu col tasto, tastiera con inclinazione; camera; Wi-Fi a 5 dBm)
 // Menu a carosello con icone, tastiera mossa con l'IMU, Wi-Fi, note salvate sulla penna,
 // domande a Gemini. Grafica con U8g2 (animazione degli occhi e logo come nella versione "passo 1").
 // Un solo tasto: pressione breve = scegli, pressione lunga = indietro.
@@ -519,11 +519,533 @@ void wrapLines(const String& s, std::vector<String>& lines, int width) {
   if (lines.empty()) lines.push_back("");
 }
 
-// lettore di testo: clic = pagina dopo (alla fine esce), doppio clic o lungo = esci
-void textView(const String& utf8) {
+// =====================================================================================
+// Formule: un pezzetto di LaTeX disegnato sul display. Nelle risposte di matematica il worker mette ogni
+// formula da sola su una riga "$$...$$"; il lettore di testo la disegna con frazioni, radici, esponenti,
+// pedici, parentesi che crescono, \boxed e lettere greche (i simboli che il font non ha sono qui sotto).
+// =====================================================================================
+#define FONT_M0 u8g2_font_5x7_tf   // formula
+#define FONT_M1 u8g2_font_4x6_tf   // esponenti, pedici, frazioni dentro frazioni
+
+// simbolo disegnato a mano: w colonne, rows righe, asc righe sopra la linea di base, op = operatore
+// (un pixel d'aria ai lati). In bits[] il bit piu' alto e' la colonna di sinistra.
+struct MSym { const char* name; uint8_t w, rows, asc, op; uint8_t bits[10]; };
+static const MSym MSYMS[] = {
+  {"pi", 5, 5, 5, 0, {0x1F, 0x0A, 0x0A, 0x0A, 0x09}},
+  {"alpha", 5, 5, 5, 0, {0x0D, 0x12, 0x12, 0x12, 0x0D}},
+  {"beta", 5, 7, 6, 0, {0x0C, 0x12, 0x1C, 0x12, 0x12, 0x1C, 0x10}},
+  {"gamma", 5, 6, 4, 0, {0x11, 0x11, 0x0A, 0x0A, 0x04, 0x04}},
+  {"delta", 5, 6, 6, 0, {0x0E, 0x10, 0x0C, 0x12, 0x12, 0x0C}},
+  {"epsilon", 5, 5, 5, 0, {0x0E, 0x10, 0x1C, 0x10, 0x0E}},
+  {"varepsilon", 5, 5, 5, 0, {0x0E, 0x10, 0x1C, 0x10, 0x0E}},
+  {"theta", 5, 6, 6, 0, {0x0C, 0x12, 0x1E, 0x12, 0x12, 0x0C}},
+  {"lambda", 5, 6, 6, 0, {0x18, 0x04, 0x0C, 0x0A, 0x12, 0x11}},
+  {"mu", 5, 5, 4, 0, {0x12, 0x12, 0x12, 0x1E, 0x10}},
+  {"rho", 5, 5, 4, 0, {0x0C, 0x12, 0x12, 0x1C, 0x10}},
+  {"sigma", 5, 5, 5, 0, {0x0F, 0x12, 0x12, 0x12, 0x0C}},
+  {"tau", 5, 5, 5, 0, {0x1F, 0x04, 0x04, 0x04, 0x03}},
+  {"phi", 5, 7, 6, 0, {0x04, 0x0E, 0x15, 0x15, 0x15, 0x0E, 0x04}},
+  {"varphi", 5, 7, 6, 0, {0x04, 0x0E, 0x15, 0x15, 0x15, 0x0E, 0x04}},
+  {"omega", 5, 5, 5, 0, {0x11, 0x11, 0x15, 0x15, 0x0A}},
+  {"Delta", 5, 6, 6, 0, {0x04, 0x0A, 0x0A, 0x11, 0x11, 0x1F}},
+  {"Sigma", 5, 6, 6, 0, {0x1F, 0x08, 0x04, 0x08, 0x10, 0x1F}},
+  {"sum", 5, 6, 6, 0, {0x1F, 0x08, 0x04, 0x08, 0x10, 0x1F}},
+  {"Omega", 5, 6, 6, 0, {0x0E, 0x11, 0x11, 0x11, 0x0A, 0x1B}},
+  {"Pi", 5, 6, 6, 0, {0x1F, 0x11, 0x11, 0x11, 0x11, 0x11}},
+  {"prod", 5, 6, 6, 0, {0x1F, 0x11, 0x11, 0x11, 0x11, 0x11}},
+  {"infty", 7, 3, 4, 0, {0x22, 0x55, 0x22}},
+  {"le", 5, 6, 6, 1, {0x03, 0x0C, 0x10, 0x0C, 0x03, 0x1F}},
+  {"leq", 5, 6, 6, 1, {0x03, 0x0C, 0x10, 0x0C, 0x03, 0x1F}},
+  {"ge", 5, 6, 6, 1, {0x18, 0x06, 0x01, 0x06, 0x18, 0x1F}},
+  {"geq", 5, 6, 6, 1, {0x18, 0x06, 0x01, 0x06, 0x18, 0x1F}},
+  {"ne", 5, 5, 5, 1, {0x02, 0x1F, 0x04, 0x1F, 0x08}},
+  {"neq", 5, 5, 5, 1, {0x02, 0x1F, 0x04, 0x1F, 0x08}},
+  {"approx", 5, 5, 5, 1, {0x0D, 0x16, 0x00, 0x0D, 0x16}},
+  {"to", 6, 5, 5, 1, {0x04, 0x02, 0x3F, 0x02, 0x04}},
+  {"rightarrow", 6, 5, 5, 1, {0x04, 0x02, 0x3F, 0x02, 0x04}},
+  {"Rightarrow", 6, 5, 5, 1, {0x04, 0x3E, 0x01, 0x3E, 0x04}},
+  {"implies", 6, 5, 5, 1, {0x04, 0x3E, 0x01, 0x3E, 0x04}},
+  {"in", 5, 5, 5, 1, {0x0F, 0x10, 0x1F, 0x10, 0x0F}},
+  {"int", 4, 10, 7, 0, {0x3, 0x4, 0x4, 0x4, 0x4, 0x4, 0x4, 0x4, 0x4, 0xC}},
+  {"partial", 5, 6, 6, 0, {0x0C, 0x02, 0x0E, 0x12, 0x12, 0x0C}},
+  {"cdot", 1, 1, 3, 1, {0x1}},
+  {"times", 5, 5, 5, 1, {0x11, 0x0A, 0x04, 0x0A, 0x11}},
+  {"div", 5, 5, 5, 1, {0x04, 0x00, 0x1F, 0x00, 0x04}},
+  {"pm", 5, 6, 6, 1, {0x04, 0x04, 0x1F, 0x04, 0x04, 0x1F}},
+  {"mp", 5, 6, 6, 1, {0x1F, 0x04, 0x04, 0x1F, 0x04, 0x04}},
+  {"circ", 3, 3, 3, 0, {0x2, 0x5, 0x2}},
+  {"degree", 3, 3, 6, 0, {0x2, 0x5, 0x2}},
+  {"cup", 5, 5, 5, 1, {0x11, 0x11, 0x11, 0x11, 0x0E}},
+  {"cap", 5, 5, 5, 1, {0x0E, 0x11, 0x11, 0x11, 0x11}},
+  {"angle", 5, 5, 5, 0, {0x01, 0x02, 0x04, 0x08, 0x1F}},
+};
+
+enum MT : uint8_t { M_ROW, M_TXT, M_SYM, M_FRAC, M_SQRT, M_SCR, M_DELIM, M_SPACE, M_BOX };
+struct MNode {
+  MT t = M_ROW;
+  uint8_t lv = 0;              // 0 = font normale, 1 = piccolo
+  int8_t pl = 0, pr = 0;       // aria a sinistra e a destra (solo nel font normale)
+  bool tall = false;           // M_DELIM: parentesi disegnate a mano, alte quanto il contenuto
+  int16_t w = 0, asc = 0, desc = 0;
+  int16_t a = -1, b = -1, c = -1;   // figli: FRAC num/den, SQRT corpo/indice, SCR base/su/giu', DELIM e BOX corpo
+  char d0 = 0, d1 = 0;         // M_DELIM: parentesi di apertura e chiusura (0 = nessuna)
+  const MSym* sym = nullptr;
+  String s;
+  std::vector<int16_t> k;      // M_ROW
+};
+
+struct TexParser {
+  const String& s;
+  std::vector<MNode>& n;
+  unsigned i = 0;
+  char rightDelim = 0;
+  TexParser(const String& str, std::vector<MNode>& nodes) : s(str), n(nodes) {}
+  int add(MT t) { MNode m; m.t = t; n.push_back(m); return n.size() - 1; }
+  int txt(const String& v, int pad = 0) { int id = add(M_TXT); n[id].s = v; n[id].pl = n[id].pr = pad; return id; }
+  int space(int w) { int id = add(M_SPACE); n[id].w = w; return id; }
+  bool end() { return i >= s.length(); }
+  void sp() { while (!end() && (s[i] == ' ' || s[i] == '\t')) i++; }
+  String name() {   // nome del comando dopo la barra
+    unsigned j = i;
+    if (end()) return "";
+    if (!isalpha((unsigned char)s[i])) { i++; return s.substring(j, i); }
+    while (!end() && isalpha((unsigned char)s[i])) i++;
+    return s.substring(j, i);
+  }
+  String rawGroup() {   // {testo} cosi' com'e'
+    sp();
+    if (end() || s[i] != '{') return "";
+    unsigned j = ++i;
+    int depth = 0;
+    for (; !end(); i++) {
+      if (s[i] == '{') depth++;
+      else if (s[i] == '}') { if (!depth) break; depth--; }
+    }
+    String r = s.substring(j, i);
+    if (!end()) i++;
+    return r;
+  }
+  char delim() {   // la parentesi dopo \left o \right
+    sp();
+    if (end()) return 0;
+    char ch = s[i++];
+    if (ch != '\\') return ch == '.' ? 0 : ch;
+    String nm = name();
+    if (nm == "{" || nm == "lbrace") return '{';
+    if (nm == "}" || nm == "rbrace") return '}';
+    if (nm == "langle") return '<';
+    if (nm == "rangle") return '>';
+    if (nm == "|" || nm == "vert" || nm == "lvert" || nm == "rvert") return '|';
+    if (nm == "lfloor" || nm == "lceil") return '[';
+    if (nm == "rfloor" || nm == "rceil") return ']';
+    return 0;
+  }
+  int arg() {
+    sp();
+    if (end()) return txt("");
+    if (s[i] == '{') { i++; bool st; return row('}', st); }
+    return token();
+  }
+  // una riga di elementi fino a 'stop': '}' graffa, ')' o ']' quel carattere, 'R' \right, 0 fine
+  int row(char stop, bool& stopped) {
+    std::vector<int16_t> items;
+    stopped = false;
+    for (;;) {
+      sp();
+      if (end()) break;
+      char ch = s[i];
+      if (ch == '}') {
+        if (stop == '}') { i++; stopped = true; break; }
+        if (stop) break;             // la chiude chi sta sopra
+        i++; continue;               // graffa in piu': la salto
+      }
+      if (stop == ')' || stop == ']') if (ch == stop) { i++; stopped = true; break; }
+      if (stop == 'R' && s.startsWith("\\right", i)) { i += 6; rightDelim = delim(); stopped = true; break; }
+      int it = token();
+      if (it < 0) continue;
+      int sup = -1, sub = -1;
+      for (;;) {
+        sp();
+        if (end() || (s[i] != '^' && s[i] != '_')) break;
+        bool up = s[i] == '^';
+        i++;
+        int x = arg();
+        if (up) sup = x; else sub = x;
+      }
+      if (sup >= 0 || sub >= 0) { int sc = add(M_SCR); n[sc].a = it; n[sc].b = sup; n[sc].c = sub; it = sc; }
+      items.push_back(it);
+    }
+    int r = add(M_ROW);
+    n[r].k = items;
+    return r;
+  }
+  int token() {
+    char ch = s[i];
+    if (ch == '^' || ch == '_') return txt("");   // esponente senza base
+    if (ch == '{') { i++; bool st; return row('}', st); }
+    if (ch == '&') { i++; return -1; }
+    if (ch == '~') { i++; return space(2); }
+    if (ch == '(') {   // parentesi tonde: se si chiudono crescono col contenuto
+      unsigned save = i;
+      size_t nn = n.size();
+      i++;
+      bool st;
+      int body = row(')', st);
+      if (st) { int id = add(M_DELIM); n[id].a = body; n[id].d0 = '('; n[id].d1 = ')'; return id; }
+      i = save + 1;
+      n.resize(nn);
+      return txt("(");
+    }
+    if (ch == '\\') {
+      i++;
+      String nm = name();
+      if (nm == "frac" || nm == "dfrac" || nm == "tfrac" || nm == "cfrac") {
+        int a = arg(); int b = arg();
+        int id = add(M_FRAC); n[id].a = a; n[id].b = b; return id;
+      }
+      if (nm == "sqrt") {
+        int idx = -1;
+        sp();
+        if (!end() && s[i] == '[') { i++; bool st; idx = row(']', st); }
+        int a = arg();
+        int id = add(M_SQRT); n[id].a = a; n[id].b = idx; return id;
+      }
+      if (nm == "boxed" || nm == "fbox") { int a = arg(); int id = add(M_BOX); n[id].a = a; return id; }
+      if (nm == "left") {
+        char o = delim();
+        bool st;
+        int body = row('R', st);
+        int id = add(M_DELIM); n[id].a = body; n[id].d0 = o; n[id].d1 = st ? rightDelim : 0; return id;
+      }
+      if (nm == "right") { delim(); return -1; }
+      if (nm == "text" || nm == "textrm" || nm == "mathrm" || nm == "textit" || nm == "mathit" || nm == "textbf" ||
+          nm == "mathbf" || nm == "operatorname" || nm == "mbox") return txt(rawGroup());
+      if (nm == "begin" || nm == "end") { rawGroup(); return -1; }
+      if (nm == "displaystyle" || nm == "textstyle" || nm == "limits" || nm == "nolimits" || nm == "\\") return -1;
+      if (nm == "overline" || nm == "bar" || nm == "vec" || nm == "hat" || nm == "tilde" || nm == "underline" ||
+          nm == "mathbb" || nm == "mathcal") return arg();
+      if (nm == ",") return space(1);
+      if (nm == ":" || nm == ";" || nm == " ") return space(2);
+      if (nm == "quad") return space(6);
+      if (nm == "qquad") return space(12);
+      if (nm == "!") return -1;
+      if (nm == "cdots" || nm == "ldots" || nm == "dots") return txt("...");
+      if (nm == "vert" || nm == "mid" || nm == "lvert" || nm == "rvert") return txt("|");
+      if (nm == "lbrace") return txt("{");
+      if (nm == "rbrace") return txt("}");
+      if (nm.length() == 1) return txt(nm);   // \% \$ \{ \} \_ \#
+      static const char* const FN[] = {"sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh",
+                                       "cosh", "tanh", "log", "ln", "lg", "exp", "lim", "max", "min", "det", "mod", "sgn"};
+      for (auto f : FN) if (nm == f) { int id = txt(nm); n[id].pr = 1; return id; }
+      for (auto& y : MSYMS) if (nm == y.name) { int id = add(M_SYM); n[id].sym = &y; if (y.op) n[id].pl = n[id].pr = 1; return id; }
+      return txt(nm);   // comando che non conosco: scrivo il nome
+    }
+    // un carattere (anche di piu' byte in UTF-8)
+    uint8_t c0 = ch;
+    unsigned len = c0 < 0x80 ? 1 : (c0 & 0xE0) == 0xC0 ? 2 : (c0 & 0xF0) == 0xE0 ? 3 : 4;
+    String v = s.substring(i, min((unsigned)s.length(), i + len));
+    i += len;
+    int id = txt(v, (ch == '+' || ch == '-' || ch == '=' || ch == '<' || ch == '>') ? 1 : 0);
+    if (ch == ',') n[id].pr = 2;
+    return id;
+  }
+};
+
+void mFont(int lv) { g.setFont(lv ? FONT_M1 : FONT_M0); }
+
+// misura ogni pezzo: larghezza, righe sopra (asc) e sotto (desc) la linea di base
+void mLayout(std::vector<MNode>& n, int id, int lv, bool inFrac) {
+  MNode& m = n[id];
+  m.lv = lv;
+  int pad = lv ? 0 : m.pl + m.pr;
+  switch (m.t) {
+    case M_TXT:
+      mFont(lv);
+      if (m.s.length()) { m.w = g.getUTF8Width(m.s.c_str()) + pad; m.asc = g.getAscent(); m.desc = -g.getDescent(); }
+      else m.w = m.asc = m.desc = 0;
+      break;
+    case M_SYM: m.w = m.sym->w + 1 + pad; m.asc = m.sym->asc; m.desc = m.sym->rows - m.sym->asc; break;
+    case M_SPACE: m.asc = m.desc = 0; break;
+    case M_ROW:
+      m.w = m.asc = m.desc = 0;
+      for (int k : m.k) {
+        mLayout(n, k, lv, inFrac);
+        const MNode& c = n[k];
+        m.w += c.w; m.asc = max(m.asc, c.asc); m.desc = max(m.desc, c.desc);
+      }
+      if (m.k.empty()) { mFont(lv); m.asc = g.getAscent(); }
+      break;
+    case M_FRAC: {
+      int cl = (lv == 0 && !inFrac) ? 0 : 1;   // la prima frazione resta grande, quelle dentro diventano piccole
+      mLayout(n, m.a, cl, true);
+      mLayout(n, m.b, cl, true);
+      const MNode &A = n[m.a], &B = n[m.b];
+      int ax = lv ? 2 : 3;   // altezza della linea di frazione sopra la base (come il segno meno)
+      m.w = max(A.w, B.w) + 2 + (lv ? 0 : 2);
+      m.asc = ax + 1 + A.desc + A.asc;
+      m.desc = max(0, -ax + 2 + B.asc + B.desc);
+      break;
+    }
+    case M_SQRT: {
+      mLayout(n, m.a, lv, inFrac);
+      const MNode& A = n[m.a];
+      int ex = 0;
+      m.asc = A.asc + 2;
+      if (m.b >= 0) {
+        mLayout(n, m.b, 1, true);
+        ex = max(0, n[m.b].w - 2);
+        m.asc = max<int>(m.asc, 5 - A.desc + n[m.b].asc);
+      }
+      m.w = ex + 5 + A.w + 1;
+      m.desc = A.desc;
+      break;
+    }
+    case M_SCR: {
+      mLayout(n, m.a, lv, inFrac);
+      const MNode& B = n[m.a];
+      int sw = 0;
+      m.asc = B.asc; m.desc = B.desc;
+      if (m.b >= 0) {
+        mLayout(n, m.b, 1, true);
+        m.asc = max<int>(m.asc, max(B.asc - 2, 3) + n[m.b].asc);
+        sw = n[m.b].w;
+      }
+      if (m.c >= 0) {
+        mLayout(n, m.c, 1, true);
+        m.desc = max<int>(m.desc, B.desc + 2 + n[m.c].desc);
+        sw = max<int>(sw, n[m.c].w);
+      }
+      m.w = B.w + sw;
+      break;
+    }
+    case M_DELIM: {
+      mLayout(n, m.a, lv, inFrac);
+      const MNode& A = n[m.a];
+      mFont(lv);
+      int fa = g.getAscent(), fd = -g.getDescent();
+      m.tall = A.asc > fa + 1 || A.desc > fd + 1;
+      if (!m.tall) {
+        char o[2] = {m.d0, 0}, c[2] = {m.d1, 0};
+        m.w = A.w + (m.d0 ? g.getStrWidth(o) : 0) + (m.d1 ? g.getStrWidth(c) : 0);
+        m.asc = max<int>(A.asc, fa); m.desc = max<int>(A.desc, fd);
+      } else {
+        m.w = A.w + (m.d0 ? 4 : 0) + (m.d1 ? 4 : 0);
+        m.asc = A.asc + 1; m.desc = A.desc + 1;
+      }
+      break;
+    }
+    case M_BOX: {
+      mLayout(n, m.a, lv, inFrac);
+      const MNode& A = n[m.a];
+      m.w = A.w + 6; m.asc = A.asc + 2; m.desc = A.desc + 2;
+      break;
+    }
+  }
+}
+
+// primitive con coordinate int tagliate al display: quelle di u8g2 sono a 8 bit e con i valori negativi
+// (formula che esce in alto mentre si scorre, o che scorre di lato) le linee oblique fanno il giro
+void mPix(int x, int y) { if (x >= 0 && x < W && y >= 0 && y < 32) g.drawPixel(x, y); }
+void mHLine(int x, int y, int w) {
+  if (y < 0 || y >= 32) return;
+  if (x < 0) { w += x; x = 0; }
+  if (x + w > W) w = W - x;
+  if (w > 0) g.drawHLine(x, y, w);
+}
+void mVLine(int x, int y, int h) {
+  if (x < 0 || x >= W) return;
+  if (y < 0) { h += y; y = 0; }
+  if (y + h > 32) h = 32 - y;
+  if (h > 0) g.drawVLine(x, y, h);
+}
+void mLine(int x0, int y0, int x1, int y1) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, e = dx + dy;
+  for (;;) {
+    mPix(x0, y0);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * e;
+    if (e2 >= dy) { e += dy; x0 += sx; }
+    if (e2 <= dx) { e += dx; y0 += sy; }
+  }
+}
+void mFrame(int x, int y, int w, int h) { mHLine(x, y, w); mHLine(x, y + h - 1, w); mVLine(x, y, h); mVLine(x + w - 1, y, h); }
+
+// parentesi alta disegnata a mano nella colonna x..x+3, dalla riga top alla bot
+void mDelim(char d, int x, int top, int bot, bool left) {
+  int h = bot - top + 1, mid = (top + bot) / 2;
+  switch (d) {
+    case '[': mVLine(x, top, h); mHLine(x, top, 3); mHLine(x, bot, 3); break;
+    case ']': mVLine(x + 3, top, h); mHLine(x + 1, top, 3); mHLine(x + 1, bot, 3); break;
+    case '|': mVLine(left ? x + 1 : x + 2, top, h); break;
+    case '{':
+      mPix(x + 2, top); mVLine(x + 1, top + 1, mid - top - 1); mPix(x, mid);
+      mVLine(x + 1, mid + 1, bot - mid - 1); mPix(x + 2, bot); break;
+    case '}':
+      mPix(x + 1, top); mVLine(x + 2, top + 1, mid - top - 1); mPix(x + 3, mid);
+      mVLine(x + 2, mid + 1, bot - mid - 1); mPix(x + 1, bot); break;
+    case '<': mLine(x + 2, top, x, mid); mLine(x, mid, x + 2, bot); break;
+    case '>': mLine(x + 1, top, x + 3, mid); mLine(x + 3, mid, x + 1, bot); break;
+    default:
+      if (left) { mPix(x + 2, top); mPix(x + 1, top + 1); mVLine(x, top + 2, h - 4); mPix(x + 1, bot - 1); mPix(x + 2, bot); }
+      else { mPix(x + 1, top); mPix(x + 2, top + 1); mVLine(x + 3, top + 2, h - 4); mPix(x + 2, bot - 1); mPix(x + 1, bot); }
+  }
+}
+
+// disegna il pezzo id con l'angolo sinistro in x e la linea di base in y
+void mDraw(const std::vector<MNode>& n, int id, int x, int y) {
+  const MNode& m = n[id];
+  int p0 = m.lv ? 0 : m.pl;
+  switch (m.t) {
+    case M_TXT: if (m.s.length() && x + m.w > 0 && x < W && y > -8 && y < 40) { mFont(m.lv); g.drawUTF8(x + p0, y, m.s.c_str()); } break;
+    case M_SYM: {
+      const MSym* s = m.sym;
+      for (int r = 0; r < s->rows; r++)
+        for (int c = 0; c < s->w; c++)
+          if (s->bits[r] & (1 << (s->w - 1 - c))) mPix(x + p0 + c, y - s->asc + r);
+      break;
+    }
+    case M_SPACE: break;
+    case M_ROW: for (int k : m.k) { mDraw(n, k, x, y); x += n[k].w; } break;
+    case M_FRAC: {
+      const MNode &A = n[m.a], &B = n[m.b];
+      int ax = m.lv ? 2 : 3, p = m.lv ? 0 : 1, bar = y - ax;
+      mHLine(x + p, bar, m.w - 2 * p);
+      mDraw(n, m.a, x + (m.w - A.w) / 2, bar - 1 - A.desc);
+      mDraw(n, m.b, x + (m.w - B.w) / 2, bar + 2 + B.asc);
+      break;
+    }
+    case M_SQRT: {
+      const MNode& A = n[m.a];
+      int ex = m.b >= 0 ? max(0, n[m.b].w - 2) : 0;
+      int x0 = x + ex, top = y - A.asc - 2, bot = y + A.desc - 1, mid = bot - 3;
+      if (m.b >= 0) mDraw(n, m.b, x, mid - 1);
+      mLine(x0, mid, x0 + 2, bot);
+      mLine(x0 + 2, bot, x0 + 4, top);
+      mHLine(x0 + 4, top, A.w + 2);
+      mDraw(n, m.a, x0 + 5, y);
+      break;
+    }
+    case M_SCR: {
+      const MNode& B = n[m.a];
+      mDraw(n, m.a, x, y);
+      if (m.b >= 0) mDraw(n, m.b, x + B.w, y - max(B.asc - 2, 3));
+      if (m.c >= 0) mDraw(n, m.c, x + B.w, y + B.desc + 2);
+      break;
+    }
+    case M_DELIM: {
+      const MNode& A = n[m.a];
+      if (!m.tall) {
+        char o[2] = {m.d0, 0}, c[2] = {m.d1, 0};
+        mFont(m.lv);
+        if (m.d0) { if (x > -8 && x < W) g.drawStr(x, y, o); x += g.getStrWidth(o); }
+        mDraw(n, m.a, x, y);
+        x += A.w;
+        mFont(m.lv);
+        if (m.d1 && x > -8 && x < W) g.drawStr(x, y, c);
+      } else {
+        int top = y - A.asc - 1, bot = y + A.desc;
+        if (m.d0) { mDelim(m.d0, x, top, bot, true); x += 4; }
+        mDraw(n, m.a, x, y);
+        x += A.w;
+        if (m.d1) mDelim(m.d1, x, top, bot, false);
+      }
+      break;
+    }
+    case M_BOX: {
+      const MNode& A = n[m.a];
+      mFrame(x + 1, y - A.asc - 2, A.w + 4, A.asc + A.desc + 4);
+      mDraw(n, m.a, x + 3, y);
+      break;
+    }
+  }
+}
+
+// =====================================================================================
+// Lettore di testo: righe di testo da 8 px e formule (alte quanto serve)
+// =====================================================================================
+struct VBlock {
+  bool math = false;
+  String s;                    // riga di testo
+  std::vector<MNode> n;        // formula
+  int16_t root = -1, w = 0, h = 8, asc = 0;
+};
+
+void addMath(std::vector<VBlock>& out, const String& tex) {
+  VBlock b;
+  b.math = true;
+  TexParser p(tex, b.n);
+  bool st;
+  b.root = p.row(0, st);
+  mLayout(b.n, b.root, 0, false);
+  const MNode& r = b.n[b.root];
+  b.w = r.w; b.asc = r.asc + 1;
+  b.h = max(8, r.asc + r.desc + 3);   // una riga d'aria sopra e due sotto
+  out.push_back(std::move(b));
+}
+
+// le righe "$$...$$" diventano formule (spezzate a "\\"), le altre righe di testo da 25 caratteri
+void buildBlocks(const String& utf8, std::vector<VBlock>& out) {
+  out.clear();
   std::vector<String> lines;
-  wrapLines(utf8, lines, 25);
-  int n = lines.size(), top = 0, maxTop = max(0, n - 4);
+  int i = 0, L = utf8.length();
+  while (i <= L) {
+    int j = utf8.indexOf('\n', i);
+    if (j < 0) j = L;
+    String line = utf8.substring(i, j);
+    line.replace("\r", "");
+    String t = line;
+    t.trim();
+    if (t.startsWith("$$")) {
+      t = t.substring(2);
+      if (t.endsWith("$$")) t = t.substring(0, t.length() - 2);
+      int a = 0;
+      for (;;) {
+        int k = t.indexOf("\\\\", a);
+        String part = t.substring(a, k < 0 ? t.length() : k);
+        part.trim();
+        if (part.length()) addMath(out, part);
+        if (k < 0) break;
+        a = k + 2;
+      }
+    } else {
+      wrapLines(line, lines, 25);
+      for (auto& l : lines) { VBlock b; b.s = l; out.push_back(std::move(b)); }
+    }
+    i = j + 1;
+  }
+  while (out.size() > 1 && !out.back().math && !out.back().s.length()) out.pop_back();
+  if (out.empty()) out.push_back(VBlock());
+}
+
+// disegna i blocchi spostati in su di y pixel; le formule piu' larghe del display scorrono avanti e indietro
+void drawBlocks(const std::vector<VBlock>& b, int y, uint32_t t) {
+  int top = 0;
+  for (auto& k : b) {
+    int sy = top - y;
+    if (sy + k.h > 0 && sy < 32) {
+      if (!k.math) { g.setFont(FONT_SMALL); g.drawUTF8(0, sy + 7, k.s.c_str()); }
+      else {
+        int x = (126 - k.w) / 2;
+        if (k.w > 126) {
+          const uint32_t STOP = 1200, PX = 40;   // ferma 1,2 s ai lati, poi 25 px al secondo
+          uint32_t span = k.w - 126, run = span * PX, p = t % (2 * STOP + 2 * run);
+          uint32_t off = p < STOP ? 0 : p < STOP + run ? (p - STOP) / PX : p < 2 * STOP + run ? span : span - (p - 2 * STOP - run) / PX;
+          x = -(int)off;
+        }
+        mDraw(k.n, k.root, x, sy + k.asc);
+      }
+    }
+    top += k.h;
+  }
+}
+
+// clic = pagina dopo (alla fine esce), doppio clic o lungo = esci
+void textView(const String& utf8) {
+  std::vector<VBlock> b;
+  buildBlocks(utf8, b);
+  int total = 0;
+  for (auto& k : b) total += k.h;
+  int maxY = max(0, total - 32), ty = 0;
   float y = 0;
   uint32_t last = millis();
   for (;;) {
@@ -531,20 +1053,21 @@ void textView(const String& utf8) {
     Ev e = btnPoll();
     if (e == EV_LONG || e == EV_DOUBLE) return;
     if (e == EV_SHORT) {
-      if (top >= maxTop) return;
-      top = min(top + 4, maxTop);
+      if (ty >= maxY) return;
+      // pagina dopo: riparte dal primo blocco che non si vedeva tutto
+      int top = 0, nt = ty + 32;
+      for (auto& k : b) { if (top + k.h > ty + 32) { nt = top; break; } top += k.h; }
+      if (nt <= ty) nt = ty + 32;
+      ty = min(nt, maxY);
     }
     if (frameDue()) {
       uint32_t now = millis();
-      y = approach(y, top * 8, now - last, 50);
+      y = approach(y, ty, now - last, 50);
       last = now;
       g.clearBuffer();
-      g.setFont(FONT_SMALL);
-      int first = (int)(y / 8);
-      for (int r = first; r < n && r <= first + 4; r++)
-        g.drawUTF8(0, 7 + r * 8 - (int)lroundf(y), lines[r].c_str());
-      if (n > 4) {
-        int h = max(3, 32 * 4 / n), sy = (int)((32 - h) * y / (maxTop * 8));
+      drawBlocks(b, (int)lroundf(y), now);
+      if (total > 32) {
+        int h = max(3, 32 * 32 / total), sy = (int)((32 - h) * y / maxY);
         g.drawVLine(127, sy, h);
       }
       float lp = longProgress();
@@ -553,6 +1076,32 @@ void textView(const String& utf8) {
     }
     delay(3);
   }
+}
+
+// TEX riga;;riga: disegna il testo come il lettore e stampa i pixel sulla seriale (per provare le formule)
+void texTest(String t) {
+  t.trim();
+  t.replace(";;", "\n");
+  std::vector<VBlock> b;
+  buildBlocks(t, b);
+  int total = 0;
+  for (auto& k : b) {
+    total += k.h;
+    if (k.math) Serial.printf("formula %d x %d px%s\n", k.w, k.h, k.w > 126 ? " (piu' larga del display: scorre)" : "");
+  }
+  uint8_t* buf = g.getBufferPtr();
+  for (int y = 0; y < max(total, 1); y += 32) {
+    g.clearBuffer();
+    drawBlocks(b, y, 0);
+    char line[129];
+    for (int r = 0; r < 32; r++) {
+      for (int x = 0; x < 128; x++) line[x] = (buf[(r / 8) * 128 + x] >> (r % 8)) & 1 ? '#' : '.';
+      line[128] = 0;
+      Serial.println(line);
+    }
+    Serial.println("--");
+  }
+  Serial.println("END");
 }
 
 // =====================================================================================
@@ -862,6 +1411,7 @@ int postAsk(const String& q, String& out) {
   if (!http.begin(cli, WORKER_URL)) { out = "URL non valido"; return -1; }
   http.addHeader("Content-Type", "text/plain; charset=utf-8");
   http.addHeader("X-Pen-Token", PEN_TOKEN);
+  http.addHeader("X-Math", "1");   // la penna sa disegnare le formule: matematica coi passaggi in LaTeX
   int code = http.POST(q);
   if (code > 0) out = http.getString();
   else out = HTTPClient::errorToString(code);
@@ -1080,6 +1630,7 @@ int postPhoto(const uint8_t* jpg, size_t len, const String& q, String& out) {
   if (!http.begin(cli, WORKER_URL)) { out = "URL non valido"; return -1; }
   http.addHeader("Content-Type", "image/jpeg");
   http.addHeader("X-Pen-Token", PEN_TOKEN);
+  http.addHeader("X-Math", "1");   // la penna sa disegnare le formule: matematica coi passaggi in LaTeX
   http.addHeader("X-Question", urlEncode(q));
   int code = http.POST((uint8_t*)jpg, len);
   if (code > 0) out = http.getString();
@@ -2213,6 +2764,7 @@ void serialLine(String l) {
     Serial.println("END");
     return;
   }
+  if (l.startsWith("TEX ")) { texTest(l.substring(4)); return; }   // disegna formule/testo e stampa i pixel
   if (l == "FOTO" || l.startsWith("FOTO ")) { photoTest(l.substring(4)); return; }   // foto + Gemini dal cavo
   if (l == "WIFI" || l.startsWith("WIFI ")) { wifiDiag(l.substring(4)); return; }   // diagnosi Wi-Fi (opzioni sopra wifiDiag)
   if (l == "AP" || l.startsWith("AP ")) { apDiag(l.substring(2)); return; }
@@ -2237,7 +2789,7 @@ void serialLine(String l) {
   } else if (c == 'b') { readPower(); Serial.printf("Vbat %.2f V, USB %d\n", vbat, usb); }
   else if (c == 'r') printReset();
   else if (c == 'z') goSleep();
-  else if (c == 'h') Serial.println("i = IMU, t = inclinazione, c = taratura, b = batteria, r = reset, z = deep sleep, NOTES / ADD / SET / DEL, WIFI / AP / XTAL / NET [opzioni], CAM, SNAP, FOTO [domanda]");
+  else if (c == 'h') Serial.println("i = IMU, t = inclinazione, c = taratura, b = batteria, r = reset, z = deep sleep, NOTES / ADD / SET / DEL, WIFI / AP / XTAL / NET [opzioni], CAM, SNAP, FOTO [domanda], TEX testo;;$$formula$$");
 }
 
 void serialCmd() {
