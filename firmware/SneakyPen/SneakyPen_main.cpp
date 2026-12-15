@@ -1,4 +1,4 @@
-// SneakyPen firmware v0.4.1 (camera: foto + domanda a Gemini; Wi-Fi a 5 dBm)
+// SneakyPen firmware v0.4.2 (camera: foto + domanda a Gemini; Wi-Fi a 5 dBm)
 // Menu a carosello con icone, tastiera mossa con l'IMU, Wi-Fi, note salvate sulla penna,
 // domande a Gemini. Grafica con U8g2 (animazione degli occhi e logo come nella versione "passo 1").
 // Un solo tasto: pressione breve = scegli, pressione lunga = indietro.
@@ -1080,25 +1080,22 @@ int postPhoto(const uint8_t* jpg, size_t len, const String& q, String& out) {
   return code;
 }
 
-String draftPhotoQ;
-
+// niente domanda da scrivere: si fotografa e Gemini risponde a quello che vede (il worker, con la
+// domanda vuota, legge il foglio e spiega o risolve quello che c'e')
 void photoFlow() {
   for (;;) {
-    // domanda (facoltativa: OK a vuoto = "spiegami cosa c'e' nel foglio")
-    if (!keyboardInput("Domanda (o OK)", draftPhotoQ, MAX_TEXT_LEN)) return;
     size_t len;
     uint8_t* jpg = viewfinder(len);
     if (!jpg) return;
     if (!ensureWifi()) { free(jpg); wifiOff(); msg("Gemini", "Senza Wi-Fi non", "posso chiedere", "tasto per uscire"); return; }
     busyStart("Guardo la foto", "chiedo a Gemini");
     String ans;
-    int code = postPhoto(jpg, len, draftPhotoQ, ans);
+    int code = postPhoto(jpg, len, "", ans);
     free(jpg);
     busyStop();
     wifiOff();
     activity();
     if (code == 200) {
-      draftPhotoQ = "";
       textView(ans);
       if (!confirm("Altra foto?")) return;
     } else {
@@ -1332,7 +1329,7 @@ void infoScreen() {
 // =====================================================================================
 struct MenuEntry { const char* label; const uint8_t* icon; };
 static const MenuEntry MENU[] = {
-  {"Chiedi a Gemini", icon_ask}, {"Foto e domanda", icon_cam}, {"Note", icon_note}, {"Wi-Fi", icon_wifi},
+  {"Chiedi a Gemini", icon_ask}, {"Foto a Gemini", icon_cam}, {"Note", icon_note}, {"Wi-Fi", icon_wifi},
   {"Impostazioni", icon_gear}, {"Info", icon_battery}, {"Spegni", icon_power},
 };
 const int MENU_N = sizeof(MENU) / sizeof(MENU[0]);
@@ -1928,7 +1925,7 @@ void netTest(const String& args) {
   Serial.println("END");
 }
 
-// FOTO [domanda]: lo stesso giro di "Foto e domanda" senza mirino e senza tastiera, per provarlo dal cavo.
+// FOTO [domanda]: lo stesso giro di "Foto a Gemini" senza mirino (qui la domanda si puo' dare), per provarlo dal cavo.
 // Stampa byte e tempi di foto, Wi-Fi e invio, il codice HTTP e la risposta di Gemini.
 void photoTest(String q) {
   q.trim();
@@ -2270,7 +2267,7 @@ void setup() {
   WiFi.mode(WIFI_OFF);
   fsOk = LittleFS.begin(true);
   if (!fsOk) Serial.println("LittleFS non montato");
-  if (loadNets().empty()) rememberNet(DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASS);
+  if (loadNets().empty() && strlen(DEFAULT_WIFI_SSID)) rememberNet(DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASS);   // rete di fabbrica solo se definita in secrets.h
   imuBegin();
   loadImuCal();
   readPower();

@@ -2,3 +2,4 @@ firmware/SneakyPen/secrets.h
 firmware/SneakyPen/build/
 worker/node_modules/
 worker/.wrangler/
+da_mandare/

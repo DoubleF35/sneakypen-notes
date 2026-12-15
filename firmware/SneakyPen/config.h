@@ -4,7 +4,7 @@
 // token del worker e Wi-Fi di fabbrica: in secrets.h (non sta nel repo, vedi secrets.h.example)
 #include "secrets.h"
 
-#define FW_VERSION      "0.4.1"
+#define FW_VERSION      "0.4.2"
 
 // worker Cloudflare che parla con Gemini (la chiave Gemini sta solo li')
 #define WORKER_URL      "https://sneakypen-ai.fedefas-210.workers.dev/ask"

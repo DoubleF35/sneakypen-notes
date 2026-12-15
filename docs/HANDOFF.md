@@ -1,4 +1,4 @@
-# SneakyPen: stato del software e problemi aperti (aggiornato al 10/12/2026, firmware v0.4.1)
+# SneakyPen: stato del software e problemi aperti (aggiornato al 15/12/2026, firmware v0.4.2)
 
 Documento di passaggio per lavorarci con Claude Code. Riassume cosa c'è, come si compila e cosa non funziona ancora.
 
@@ -11,7 +11,7 @@ Penna AI per studenti (anche DSA). Si scrive una domanda oppure si fotografa il 
 - IMU: LSM6DSO su I2C 0x6A, INT1 su GPIO4. WHO_AM_I 0x0F = 0x6C.
 - Un solo tasto su GPIO1 (premuto = LOW, va bene per il risveglio dal deep sleep).
 - Batteria su GPIO2 (partitore 1M/1M, x2), USB presente su GPIO7 (partitore 100k/150k).
-- Camera OV2640 (alimentazione con GPIO21 LOW): collegata il 10/12, ma il sensore non risponde. Vedi "Problema 3".
+- Camera OV2640 (alimentazione con GPIO21 LOW): funziona dal 15/12 con un adattatore che rigira il flat. Vedi "Problema 3".
 - Antenna chip Walsin RFANT3216120A5T con rete di accordo R16/C19 (montati: R16 = 0 Ω, C19 non montato). Vedi "Problema 1".
 - Mappa completa dei pin in `firmware/SneakyPen/sneakypen_pins.h` e in `docs/hardware.md`.
 
@@ -20,7 +20,7 @@ Penna AI per studenti (anche DSA). Si scrive una domanda oppure si fotografa il 
 | Cartella | Cosa |
 |---|---|
 | `index.html` | Pagina note (GitHub Pages: https://federicofassio.it/sneakypen-notes/) |
-| `firmware/SneakyPen/` | Firmware v0.4.1 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
+| `firmware/SneakyPen/` | Firmware v0.4.2 (sketch Arduino: `SneakyPen.ino` vuoto + `SneakyPen_main.cpp`) |
 | `worker/` | Worker Cloudflare `sneakypen-ai` (Gemini + note dalla pagina web) |
 | `docs/` | Questo documento e le note hardware |
 
@@ -52,6 +52,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 - **v0.4** (10/12): camera, voce di menu Foto e domanda. Era partita dalla v0.3 e non aveva le correzioni sotto.
 - **v0.3.2-0.3.5** (03/12): Wi-Fi a 5 dBm (vedi "Problema 1"), note sincronizzate col cavo, tastiera con passo ripetuto, comandi di diagnosi.
 - **v0.4.1** (10/12): le due cose insieme, più il comando seriale `FOTO` per provare foto e Gemini dal cavo.
+- **v0.4.2** (15/12): la voce di menu diventa **Foto a Gemini**: niente domanda da scrivere, si scatta e Gemini risponde a quello che vede (il worker, con `X-Question` vuoto, spiega o risolve quello che c'è nel foglio). La rete Wi-Fi di fabbrica si salva solo se `DEFAULT_WIFI_SSID` non è vuoto, così si può dare un binario senza la propria rete. Comandi diagnostici `CAM pin`, `CAM on/off`, `CAM xclk= t=`.
 
 ## Novità della v0.4: camera
 
@@ -71,7 +72,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 - **Comandi:** tasto breve = scegli, tasto lungo (600 ms) = indietro. La barra sotto il titolo si riempie mentre tieni premuto.
 - **Movimento a scatti:** un'inclinazione oltre ~15° (0,25 g rispetto alla posizione di partenza, tenuta 120 ms) fa un passo. Per il passo dopo bisogna tornare dritti. Il riferimento segue piano la mano quando la penna è quasi dritta. Parametri in `config.h`: `NAV_DEAD`, `NAV_FAR` e `NAV_REPEAT_MS` (solo tastiera, vedi sotto), `NAV_HOLD_MS`, `IMU_ALPHA`.
 - **Taratura:** al primo avvio, in 3 passi (posizione di lettura, inclina a destra, inclina in giù). Si salva in NVS e si rifà da Impostazioni.
-- **Menu:** Chiedi a Gemini, Foto e domanda, Note, Wi-Fi, Impostazioni, Info, Spegni.
+- **Menu:** Chiedi a Gemini, Foto a Gemini, Note, Wi-Fi, Impostazioni, Info, Spegni.
 - **Tastiera:** 3 righe x 16 tasti da 8x8 px nella parte bassa. Pagine minuscole, maiuscole e simboli con le accentate; tasti spazio, cancella e OK.
   - In orizzontale un'inclinazione piccola sposta di un tasto.
   - Tenendo un'inclinazione forte, oltre ~33° (`NAV_FAR`, 0,55 g), dopo il primo passo il cursore avanza di un tasto ogni 0,5 s (`NAV_REPEAT_MS`). In fondo alla riga si ferma; tornando dritti si ferma dov'è.
@@ -89,14 +90,14 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 | Comando | Risposta |
 |---|---|
-| `HELLO` | `SNEAKYPEN 0.4.1` |
+| `HELLO` | `SNEAKYPEN 0.4.2` |
 | `NOTES` | `NOTE <i> <testo>` per ogni nota, poi `END` |
 | `ADD <testo>` / `SET <i> <testo>` / `DEL <i>` | `OK` o `ERR ...` |
 | `CAM [xclk=10] [t=500]` | accende la camera, stampa `camera ok, PID 0x26` e la rispegne. Se non la trova fa la diagnosi: livelli di SIOD/SIOC a camera spenta e accesa, attività di VSYNC/HREF/PCLK/D7, scansione del bus SCCB e registri di identificazione di chi risponde. `xclk` (MHz) e `t` (ms dopo l'accensione) valgono solo per la diagnosi. Finisce con `END` |
 | `CAM on` / `CAM off` | tiene la camera accesa con XCLK, per misurare col tester CAM_3V3, 2,8 V (U6) e 1,2 V (U7); `CAM off` la spegne. Mai con il modulo del 10/12 inserito (vedi "Problema 3") |
 | `CAM pin` | il flat tocca? Legge ogni pin della camera col pull-up e col pull-down, a camera spenta e accesa: `-` = nessuno tiene il pin, `0`/`1` = tenuto basso/alto. Va confrontato con il flat tolto. Finisce con `END` |
 | `SNAP` | scatta in UXGA e stampa `JPEG <byte>`, il JPEG in base64 a righe, `END` |
-| `FOTO [domanda]` | come Foto e domanda ma senza mirino e tastiera: scatta, si connette, manda la foto al worker e stampa byte, tempi, codice HTTP e la risposta di Gemini, poi `END`. Senza domanda Gemini spiega quello che vede |
+| `FOTO [domanda]` | come Foto a Gemini ma senza mirino (dal cavo si può aggiungere una domanda): scatta, si connette, manda la foto al worker e stampa byte, tempi, codice HTTP e la risposta di Gemini, poi `END`. Senza domanda Gemini spiega quello che vede |
 | `NET` oppure `NET p=7 n=5` | prova completa come la usa la penna: si connette alle reti salvate (potenza di `config.h`, oppure `p=` in dBm solo per la prova) e fa GET HTTPS al worker su `/inbox?peek=1`, che non svuota le note. Stampa tempi, RSSI, codice HTTP e byte, mai il contenuto. Finisce con `RIASSUNTO NET: Wi-Fi x/n, HTTPS 200 x/n` e `END` |
 | `WIFI [opzioni]` | diagnosi: scansione dettagliata (BSSID, canale, auth, cifratura, phy, paese), poi tentativi di connessione con tutti gli eventi, i motivi e la potenza letta dal driver. Opzioni: `p=8.5` (dBm), `ch=9`, `bssid`, `min=wpa`, `pmf=off\|cap\|req`, `ps=0\|1\|2`, `proto=b\|bg\|bgn`, `no11b`, `bw=20\|40`, `cc` (paese IT fisso), `all`, `n=3`, `t=12`, `log=0..3`, `cal`, `ssid=NOME`. Finisce con `RIASSUNTO` e `END` |
 | `AP [p=… ch=… t=…]` / `AP sweep ch=9 t=15` | la penna fa da access point `SneakyPen-TEST` (password casuale): dal PC si legge con che RSSI arrivano i beacon. `sweep` scende di potenza a gradini da 20 a 2 dBm |
@@ -110,7 +111,7 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,Flash
 
 - URL: https://sneakypen-ai.fedefas-210.workers.dev (account Cloudflare di Federico, deploy con `npx wrangler deploy` dalla cartella `worker`).
 - Segreti: `GEMINI_API_KEY` (chiave gratuita di Federico) e `PEN_TOKEN` (deve essere uguale a quello in `secrets.h`).
-- `POST /ask`: domanda in text/plain, oppure image/jpeg con la domanda nell'header `X-Question` (Foto e domanda). Risponde in testo semplice già pulito per il display.
+- `POST /ask`: domanda in text/plain, oppure image/jpeg con la domanda nell'header `X-Question` (Foto a Gemini la manda vuota). Risponde in testo semplice già pulito per il display.
 - Modelli: principale `gemini-3.5-flash-lite` (2-9 s), riserva `gemini-3.6-flash`. Il 03/12 il 3.6 sul piano gratuito andava in 503 o timeout. Timeout di 15 s per modello. L'header `X-Debug` dice quale modello ha risposto e in quanto tempo.
 - `/inbox` (KV `NOTES`): `POST` aggiunge una nota in attesa, `GET` le consegna alla penna e svuota, `GET ?peek=1` le mostra senza svuotare, `DELETE` svuota. CORS aperto, protetto dal token.
 
@@ -176,9 +177,21 @@ A 5 dBm la portata è ridotta: lontano dal router la penna può vedere la rete m
 - Si regola in `config.h`: `NAV_FAR` è la soglia, `NAV_REPEAT_MS` la velocità. Il comando `t` stampa l'inclinazione (in g) mentre muovi la penna, così si vede a quanto arrivi.
 - Taratura salvata: X = asse 1 (segno -1), Y = asse 2 (segno +1). Se le direzioni sono sbagliate, si rifà da Impostazioni.
 
-### 3. Camera: il sensore non risponde (10/12)
+### 3. Camera: flat con i pin rovesciati (risolto il 15/12 con un adattatore)
 
-**Il modulo arrivato il 10/12 è stato tolto e non va reinserito.** Con quel flat le alimentazioni del modulo finiscono sui pin sbagliati. Col connettore vuoto i comandi della camera si possono usare senza rischi.
+**Prove del 15/12 (v0.4.1 e poi v0.4.2, flat rigirato con un adattatore):**
+
+- `CAM pin`: nessun pin fermo a tensione intermedia (sparito il segnale del flat rovesciato); a camera spenta i pin sono tenuti dal modulo, quindi il flat tocca.
+- `CAM`: `camera ok, PID 0x26` (OV2640), anche con la 0.4.2.
+- `SNAP`: JPEG 1600x1200 da 106 KB, immagine vera (un po' verdina e fuori fuoco perché troppo vicina; fuoco a ~20 cm e colori da controllare).
+- `FOTO`: foto 220 KB in 1,1 s, Wi-Fi in 4,4 s (RSSI -69, 5 dBm), invio e risposta HTTP 200 in 13 s; Gemini descrive bene la foto. Nessun brownout (`r`).
+- Non ancora provato a mano sulla penna: la voce di menu "Foto a Gemini" col mirino.
+
+Sotto, la diagnosi del 10/12 col flat originale.
+
+#### Diagnosi del 10/12
+
+**Senza adattatore il flat non va inserito**: le alimentazioni del modulo finiscono sui pin sbagliati. Prima di provare un collegamento nuovo conviene lanciare `CAM pin` (accende la camera per ~0,2 s) e controllare che nella riga in mV non ci siano pin fermi con i due valori quasi uguali.
 
 **Cosa si è visto** (v0.4.1, camera collegata):
 
@@ -219,7 +232,7 @@ Niente modifiche a J3 o allo schema finché un modulo col flat rovesciato non d�
 ### 4. Da fare
 
 - Provare "Scarica dal web": note mandate dalla pagina e scaricate dalla penna via Wi-Fi. `NET` prova già il collegamento col worker.
-- Quando la camera risponde (vedi "Problema 3"): `SNAP` (salvare il JPEG e controllare fuoco a ~20 cm, orientamento con `CAM_VFLIP`/`CAM_HMIRROR`, leggibilità del testo), poi `FOTO` (quanto ci mette l'invio a 5 dBm) e il flusso completo Foto e domanda dal menu. Se l'invio è lento o fallisce si abbassano `CAM_FRAME`/`CAM_JPEG_Q`, non si alza la potenza Wi-Fi.
+- Camera (funziona dal 15/12, vedi "Problema 3"): provare a mano la voce "Foto a Gemini" col mirino, poi `SNAP` (salvare il JPEG e controllare fuoco a ~20 cm, orientamento con `CAM_VFLIP`/`CAM_HMIRROR`, leggibilità del testo), poi `FOTO` (quanto ci mette l'invio a 5 dBm) e il flusso completo Foto e domanda dal menu. Se l'invio è lento o fallisce si abbassano `CAM_FRAME`/`CAM_JPEG_Q`, non si alza la potenza Wi-Fi.
 - Se al momento dello scatto o dell'invio compare BROWNOUT nel reset reason, il 3,3 V cala: controllare C29/bulk e i tempi di accensione.
 - HTTPS con `setInsecure()`: per il prodotto va verificato il certificato (bundle CA).
 - Centratura del buco del display nella scocca: c'era uno sketch di test con punti, cornice e righello (`Downloads\SneakyPen_S3\firmware\sneakypen_dots` sul PC).
